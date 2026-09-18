@@ -1,0 +1,525 @@
+//! Backup provider backed by the [`lorentz`] library.
+//!
+//! The lorentz library is fully synchronous (it uses std threads and never
+//! depends on tokio), so every operation here runs inside
+//! `tokio::task::spawn_blocking` and progress is forwarded into the
+//! `CommandResponseSender` with `blocking_send`.
+use std::{
+    path::{Path, PathBuf},
+    sync::{atomic::AtomicBool, Arc, Mutex},
+    time::{Duration, Instant},
+};
+
+use anyhow::{anyhow, Context};
+use async_trait::async_trait;
+use tokio::sync::Semaphore;
+
+use crate::{
+    borgtui::CommandResponse,
+    profiles::{Passphrase, PruneOptions, Repository, RepositoryOptions},
+    types::{
+        send_check_complete, send_error, send_info, take_repo_lock, Archive, BackupCreateProgress,
+        BackupCreationProgress, BorgResult, CommandResponseSender, RepositoryArchives,
+    },
+};
+
+use super::backup_provider::BackupProvider;
+
+const LOGGING_THROTTLE_TIME: Duration = Duration::from_millis(40);
+/// How long to wait for the mount thread to report a failure before assuming
+/// the mount came up successfully (lorentz' `mount` blocks until unmounted).
+const MOUNT_READINESS_WAIT: Duration = Duration::from_millis(500);
+
+const LORENTZ_PASSPHRASE_REQUIRED: &str = "Lorentz repositories require a password! Please check your configuration using `borgtui config-path`";
+
+pub(crate) struct LorentzProvider;
+
+fn lorentz_passphrase(passphrase: Option<Passphrase>) -> BorgResult<lorentz::SecretString> {
+    let passphrase = passphrase.ok_or_else(|| anyhow!(LORENTZ_PASSPHRASE_REQUIRED))?;
+    Ok(lorentz::SecretString::from(passphrase.inner()))
+}
+
+fn passphrase_from_repo(repo: &Repository) -> BorgResult<lorentz::SecretString> {
+    lorentz_passphrase(repo.get_passphrase()?)
+}
+
+/// Open a lorentz repository. Must be called from a blocking context.
+fn open_repo(repo_loc: &str, passphrase: lorentz::SecretString) -> BorgResult<lorentz::Repository> {
+    lorentz::Repository::open(Path::new(repo_loc), passphrase)
+        .map_err(anyhow::Error::new)
+        .with_context(|| format!("Failed to open lorentz repository {repo_loc}"))
+}
+
+/// Forward `lorentz::Progress` events into borgtui's command response channel.
+///
+/// The returned closure is called from lorentz' worker threads, so it uses
+/// `blocking_send`. Backup progress is throttled; warnings and messages are
+/// always forwarded.
+fn progress_forwarder(
+    sender: CommandResponseSender,
+    repo_loc: String,
+) -> impl Fn(lorentz::Progress) + Sync + Send {
+    let last_update = Mutex::new(Instant::now() - LOGGING_THROTTLE_TIME);
+    move |progress| {
+        let msg = match progress {
+            lorentz::Progress::Backup {
+                files,
+                bytes_total,
+                bytes_stored,
+                current,
+                ..
+            } => {
+                {
+                    let mut last_update = match last_update.lock() {
+                        Ok(last_update) => last_update,
+                        Err(poisoned) => poisoned.into_inner(),
+                    };
+                    if last_update.elapsed() < LOGGING_THROTTLE_TIME {
+                        return;
+                    }
+                    *last_update = Instant::now();
+                }
+                CommandResponse::CreateProgress(BackupCreateProgress {
+                    repository: repo_loc.clone(),
+                    create_progress: BackupCreationProgress::InProgress {
+                        original_size: bytes_total,
+                        compressed_size: bytes_stored,
+                        deduplicated_size: bytes_stored,
+                        num_files: files,
+                        current_path: current,
+                    },
+                })
+            }
+            lorentz::Progress::Warning(message) => {
+                CommandResponse::Error(format!("[{repo_loc}] {message}"))
+            }
+            lorentz::Progress::Message(message) => {
+                CommandResponse::Info(format!("[{repo_loc}] {message}"))
+            }
+            // Restore/Check/Gc progress isn't surfaced by borgtui yet.
+            _ => return,
+        };
+        if let Err(e) = sender.blocking_send(msg) {
+            tracing::error!("Failed to send lorentz progress: {e}");
+        }
+    }
+}
+
+/// Forward `lorentz::Progress` as check progress messages.
+fn check_progress_forwarder(
+    sender: CommandResponseSender,
+    repo_loc: String,
+) -> impl Fn(lorentz::Progress) + Sync + Send {
+    let last_update = Mutex::new(Instant::now() - LOGGING_THROTTLE_TIME);
+    move |progress| {
+        let message = match progress {
+            lorentz::Progress::Check {
+                chunks_checked,
+                chunks_total,
+                errors,
+            } => {
+                {
+                    let mut last_update = match last_update.lock() {
+                        Ok(last_update) => last_update,
+                        Err(poisoned) => poisoned.into_inner(),
+                    };
+                    if last_update.elapsed() < LOGGING_THROTTLE_TIME {
+                        return;
+                    }
+                    *last_update = Instant::now();
+                }
+                format!("Checked {chunks_checked} / {chunks_total} chunks ({errors} errors)")
+            }
+            lorentz::Progress::Gc {
+                phase,
+                done,
+                total,
+            } => format!("{phase}: {done} / {total}"),
+            lorentz::Progress::Warning(message) | lorentz::Progress::Message(message) => message,
+            _ => return,
+        };
+        let msg = CommandResponse::CheckProgress(crate::types::CheckProgress::new(
+            repo_loc.clone(),
+            message,
+        ));
+        if let Err(e) = sender.blocking_send(msg) {
+            tracing::error!("Failed to send lorentz check progress: {e}");
+        }
+    }
+}
+
+/// Convert a snapshot's nanosecond timestamp into a `NaiveDateTime`.
+fn creation_date(time_ns: i64) -> chrono::NaiveDateTime {
+    chrono::DateTime::from_timestamp(
+        time_ns.div_euclid(1_000_000_000),
+        time_ns.rem_euclid(1_000_000_000) as u32,
+    )
+    .unwrap_or_default()
+    .naive_utc()
+}
+
+impl LorentzProvider {
+    /// Run `check` (optionally repairing) and report the outcome.
+    async fn check_inner(
+        &self,
+        repo: &Repository,
+        repair: bool,
+        progress_channel: CommandResponseSender,
+    ) -> BorgResult<bool> {
+        take_repo_lock!(progress_channel, repo);
+        let repo_loc = repo.path();
+        let passphrase = passphrase_from_repo(repo)?;
+        let progress = check_progress_forwarder(progress_channel.clone(), repo_loc.clone());
+
+        let repo_loc_clone = repo_loc.clone();
+        let report = tokio::task::spawn_blocking(move || {
+            let lorentz_repo = open_repo(&repo_loc_clone, passphrase)?;
+            lorentz_repo
+                .check(
+                    lorentz::CheckOptions {
+                        repair,
+                        ..Default::default()
+                    },
+                    &progress,
+                )
+                .map_err(anyhow::Error::new)
+                .with_context(|| format!("Failed to check lorentz repository {repo_loc_clone}"))
+        })
+        .await?;
+
+        match report {
+            Ok(report) => {
+                let error = if report.is_ok() {
+                    None
+                } else {
+                    Some(format!(
+                        "{} missing chunk(s), {} corrupt chunk(s), {} bad snapshot(s)",
+                        report.missing_referenced.len(),
+                        report.corrupt.len(),
+                        report.bad_snapshots.len()
+                    ))
+                };
+                let is_ok = error.is_none();
+                send_check_complete!(progress_channel, repo_loc, error);
+                Ok(is_ok)
+            }
+            Err(e) => {
+                send_check_complete!(progress_channel, repo_loc, Some(e.to_string()));
+                Err(e)
+            }
+        }
+    }
+}
+
+#[async_trait]
+impl BackupProvider for LorentzProvider {
+    async fn create_backup(
+        &self,
+        archive_name: String,
+        backup_paths: &[PathBuf],
+        exclude_patterns: &[String],
+        exclude_caches: bool,
+        repo: Repository,
+        progress_channel: CommandResponseSender,
+        completion_semaphore: Arc<Semaphore>,
+    ) -> BorgResult<()> {
+        let passphrase = passphrase_from_repo(&repo)?;
+        let repo_loc = repo.path();
+        let paths = backup_paths.to_vec();
+        let excludes = exclude_patterns.to_vec();
+        let fully_qualified_name = format!("{repo_loc}::{archive_name}");
+        send_info!(
+            progress_channel,
+            format!("Starting lorentz backup of {fully_qualified_name}")
+        );
+
+        let progress = progress_forwarder(progress_channel.clone(), repo_loc.clone());
+        let repo_loc_clone = repo_loc.clone();
+        let handle = tokio::task::spawn_blocking(move || -> BorgResult<()> {
+            let lorentz_repo = open_repo(&repo_loc_clone, passphrase)?;
+            let snapshot = lorentz_repo
+                .backup(
+                    lorentz::BackupOptions {
+                        name: Some(archive_name),
+                        paths,
+                        excludes,
+                        exclude_caches,
+                        background: true,
+                        ..Default::default()
+                    },
+                    &progress,
+                )
+                .map_err(anyhow::Error::new)
+                .with_context(|| format!("Lorentz backup of {repo_loc_clone} failed"))?;
+            tracing::info!("Snapshot taken! {}", snapshot.id.to_hex());
+            Ok(())
+        });
+
+        tokio::spawn(async move {
+            match handle.await {
+                Ok(Ok(())) => {
+                    if let Err(e) = progress_channel
+                        .send(CommandResponse::CreateProgress(BackupCreateProgress {
+                            repository: repo_loc,
+                            create_progress: BackupCreationProgress::Finished,
+                        }))
+                        .await
+                    {
+                        tracing::error!("Failed to send lorentz backup completion: {e}");
+                    }
+                    send_info!(
+                        progress_channel,
+                        format!("Completed lorentz backup for {fully_qualified_name}")
+                    );
+                }
+                Ok(Err(e)) => send_error!(progress_channel, format!("Lorentz backup failed: {e}")),
+                Err(e) => send_error!(
+                    progress_channel,
+                    format!("Failed to spawn thread for lorentz backup: {e}")
+                ),
+            }
+            completion_semaphore.add_permits(1);
+        });
+        Ok(())
+    }
+
+    async fn list_archives(&self, repo: &Repository) -> BorgResult<RepositoryArchives> {
+        let repo_loc = repo.path();
+        let passphrase = passphrase_from_repo(repo)?;
+        let repo_loc_clone = repo_loc.clone();
+        let snapshots = tokio::task::spawn_blocking(move || -> BorgResult<_> {
+            let lorentz_repo = open_repo(&repo_loc_clone, passphrase)?;
+            lorentz_repo
+                .snapshots()
+                .map_err(anyhow::Error::new)
+                .with_context(|| format!("Failed to list lorentz snapshots in {repo_loc_clone}"))
+        })
+        .await??;
+
+        let archives = snapshots
+            .into_iter()
+            .map(|snapshot| Archive {
+                name: snapshot.name,
+                creation_date: creation_date(snapshot.time),
+            })
+            .collect();
+
+        Ok(RepositoryArchives {
+            path: repo_loc,
+            archives,
+        })
+    }
+
+    async fn init_repo(
+        &self,
+        repo_loc: String,
+        passphrase: Option<Passphrase>,
+        config: RepositoryOptions,
+    ) -> BorgResult<()> {
+        let passphrase = lorentz_passphrase(passphrase)?;
+        let options = config.lorentz_options()?;
+        let repo_loc_clone = repo_loc.clone();
+        tokio::task::spawn_blocking(move || -> BorgResult<()> {
+            let defaults = lorentz::InitOptions::default();
+            lorentz::Repository::init(
+                Path::new(&repo_loc_clone),
+                passphrase,
+                lorentz::InitOptions {
+                    pack_size: options.pack_size.unwrap_or(defaults.pack_size),
+                    ..defaults
+                },
+            )
+            .map_err(anyhow::Error::new)
+            .with_context(|| format!("Failed to initialize lorentz repository {repo_loc_clone}"))?;
+            Ok(())
+        })
+        .await??;
+        tracing::info!("Initialized lorentz repository {repo_loc}");
+        Ok(())
+    }
+
+    async fn mount(
+        &self,
+        repo: &Repository,
+        given_repository_path: String,
+        mountpoint: PathBuf,
+    ) -> BorgResult<()> {
+        if repo.disabled() {
+            anyhow::bail!("Attempted to mount disabled repo: {}", repo);
+        }
+        // See if the path exists, and if not, try to make it
+        if let Ok(false) = tokio::fs::try_exists(&mountpoint).await {
+            tracing::info!(
+                "Attempting to create directory for mounting: {}",
+                mountpoint.to_string_lossy()
+            );
+            tokio::fs::create_dir_all(&mountpoint).await?;
+        }
+
+        let passphrase = passphrase_from_repo(repo)?;
+        let repo_loc = repo.path();
+        // borgtui passes the repo path (optionally "<repo>::<snapshot>"); only
+        // the snapshot part is meaningful to lorentz.
+        let snapshot = given_repository_path
+            .split_once("::")
+            .map(|(_, snapshot)| snapshot)
+            .filter(|snapshot| !snapshot.is_empty())
+            .map(|snapshot| snapshot.to_string());
+
+        let repo_loc_clone = repo_loc.clone();
+        // `lorentz::mount::mount` blocks until the filesystem is unmounted, so
+        // this handle is deliberately never awaited to completion.
+        let handle = tokio::task::spawn_blocking(move || -> BorgResult<()> {
+            let lorentz_repo = open_repo(&repo_loc_clone, passphrase)?;
+            tracing::info!(
+                "Mounting lorentz repo: {} at {}",
+                repo_loc_clone,
+                mountpoint.to_string_lossy()
+            );
+            tracing::info!("BorgTUI will block until the filesystem is unmounted.");
+            lorentz::mount::mount(
+                Arc::new(lorentz_repo),
+                &mountpoint,
+                lorentz::mount::MountOptions {
+                    snapshot,
+                    ..Default::default()
+                },
+                Arc::new(AtomicBool::new(false)),
+            )
+            .map_err(anyhow::Error::new)
+            .with_context(|| format!("Failed to mount lorentz repository {repo_loc_clone}"))?;
+            Ok(())
+        });
+
+        // Give the mount a moment to fail loudly (bad passphrase, missing
+        // repository, ...) before reporting success.
+        tokio::select! {
+            joined = handle => match joined {
+                Ok(Ok(())) => tracing::info!("Lorentz mount for {repo_loc} exited immediately"),
+                Ok(Err(e)) => return Err(e),
+                Err(e) => return Err(anyhow!("Failed to spawn lorentz mount thread: {e}")),
+            },
+            _ = tokio::time::sleep(MOUNT_READINESS_WAIT) => {}
+        }
+        Ok(())
+    }
+
+    async fn unmount(&self, mountpoint: PathBuf) -> BorgResult<()> {
+        tokio::task::spawn_blocking(move || -> BorgResult<()> {
+            lorentz::mount::unmount(&mountpoint)
+                .map_err(anyhow::Error::new)
+                .with_context(|| format!("Failed to unmount {}", mountpoint.to_string_lossy()))
+        })
+        .await??;
+        Ok(())
+    }
+
+    async fn prune(
+        &self,
+        repo: &Repository,
+        prune_options: PruneOptions,
+        progress_channel: CommandResponseSender,
+    ) -> BorgResult<()> {
+        take_repo_lock!(progress_channel, repo);
+        let repo_loc = repo.path();
+        let passphrase = passphrase_from_repo(repo)?;
+        let progress = check_progress_forwarder(progress_channel.clone(), repo_loc.clone());
+
+        let repo_loc_clone = repo_loc.clone();
+        let result = tokio::task::spawn_blocking(move || -> BorgResult<()> {
+            let lorentz_repo = open_repo(&repo_loc_clone, passphrase)?;
+            let policy = lorentz::policy::KeepPolicy {
+                daily: Some(prune_options.keep_daily.get() as u32),
+                weekly: Some(prune_options.keep_weekly.get() as u32),
+                monthly: Some(prune_options.keep_monthly.get() as u32),
+                yearly: Some(prune_options.keep_yearly.get() as u32),
+                ..Default::default()
+            };
+            let outcome = lorentz_repo
+                .forget(&policy, false)
+                .map_err(anyhow::Error::new)
+                .with_context(|| format!("Failed to forget lorentz snapshots in {repo_loc_clone}"))?;
+            tracing::info!(
+                "Forgot {} lorentz snapshot(s) in {} ({} kept)",
+                outcome.forgotten.len(),
+                repo_loc_clone,
+                outcome.kept.len()
+            );
+            lorentz_repo
+                .gc(false, &progress)
+                .map_err(anyhow::Error::new)
+                .with_context(|| format!("Failed to garbage collect {repo_loc_clone}"))?;
+            Ok(())
+        })
+        .await?;
+
+        match result {
+            Ok(()) => {
+                send_info!(progress_channel, format!("Pruned lorentz repo {repo_loc}"));
+                Ok(())
+            }
+            Err(e) => {
+                send_error!(progress_channel, format!("Failed to prune {repo_loc}: {e}"));
+                Err(e)
+            }
+        }
+    }
+
+    async fn compact(
+        &self,
+        repo: &Repository,
+        progress_channel: CommandResponseSender,
+    ) -> BorgResult<()> {
+        take_repo_lock!(progress_channel, repo);
+        let repo_loc = repo.path();
+        let passphrase = passphrase_from_repo(repo)?;
+        let progress = check_progress_forwarder(progress_channel.clone(), repo_loc.clone());
+
+        let repo_loc_clone = repo_loc.clone();
+        let result = tokio::task::spawn_blocking(move || -> BorgResult<()> {
+            let lorentz_repo = open_repo(&repo_loc_clone, passphrase)?;
+            let stats = lorentz_repo
+                .gc(false, &progress)
+                .map_err(anyhow::Error::new)
+                .with_context(|| format!("Failed to garbage collect {repo_loc_clone}"))?;
+            tracing::info!(
+                "Compacted {}: removed {} chunk(s) in {} pack(s)",
+                repo_loc_clone,
+                stats.chunks_removed,
+                stats.packs_removed
+            );
+            Ok(())
+        })
+        .await?;
+
+        match result {
+            Ok(()) => {
+                send_info!(progress_channel, format!("Compacted lorentz repo {repo_loc}"));
+                Ok(())
+            }
+            Err(e) => {
+                send_error!(
+                    progress_channel,
+                    format!("Failed to compact {repo_loc}: {e}")
+                );
+                Err(e)
+            }
+        }
+    }
+
+    async fn check(
+        &self,
+        repo: &Repository,
+        progress_channel: CommandResponseSender,
+    ) -> BorgResult<bool> {
+        self.check_inner(repo, false, progress_channel).await
+    }
+
+    async fn repair(
+        &self,
+        repo: &Repository,
+        progress_channel: CommandResponseSender,
+    ) -> BorgResult<bool> {
+        self.check_inner(repo, true, progress_channel).await
+    }
+}

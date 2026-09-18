@@ -83,7 +83,7 @@ pub(crate) enum Action {
         /// - /hdd2/NewBackup
         location: String,
 
-        /// Repository kind ("borg" or "rustic").
+        /// Repository kind ("borg", "restic", "rustic" or "lorentz").
         #[arg(long, default_value = "borg")]
         kind: RepositoryKind,
 
@@ -113,7 +113,7 @@ pub(crate) enum Action {
         #[arg(short, long)]
         rsh: Option<String>,
 
-        /// Repository kind ("borg" or "rustic").
+        /// Repository kind ("borg", "restic", "rustic" or "lorentz").
         #[arg(long, default_value = "borg")]
         kind: RepositoryKind,
 

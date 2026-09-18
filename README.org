@@ -299,7 +299,7 @@ Restic is more mature and stable.
 ** Backends
 
 BorgTUI supports several backends. The default is Borg V1 which is the most widely used version of Borg.
-It also supports [[https://github.com/restic/restic][restic]] and [[https://github.com/rustic-rs/rustic][rustic]].
+It also supports [[https://github.com/restic/restic][restic]], [[https://github.com/rustic-rs/rustic][rustic]] and [[https://github.com/dpbriggs/lorentz][lorentz]].
 
 *** BorgV1
 
@@ -362,6 +362,37 @@ To initialize a rustic repo follow the usual init process but with =--kind rusti
 Same idea for adding repos -- just do =borgtui add-repo --kind rustic <..>=.
 
 **WARNING**: Rustic support is not production grade yet. It's intended to provide N+1 redundancy in terms of backup providers. Please use it in conjunction with other backup providers (borg, whatever you use, etc).
+
+*** lorentz (Experimental)
+
+BorgTUI supports [[https://github.com/dpbriggs/lorentz][lorentz]] as a native backup backend. It's linked
+in as a library so there's no binary to install. Repositories are always
+encrypted: a passphrase is required to initialize, back up to, list, mount or
+check a lorentz repository.
+
+The only configuration knob is an optional target pack size (in bytes) used
+when the repository is initialized:
+
+#+begin_src json
+  "repos": [
+    {
+      "path": "/home/david/lorentz-test-repo",
+      "config": {
+        "Lorentz": {
+          "pack_size": null
+        }
+      }
+    },
+  ]
+#+end_src
+
+To initialize a lorentz repo follow the usual init process but with =--kind lorentz= passed in.
+Same idea for adding repos -- just do =borgtui add-repo --kind lorentz <..>=.
+
+Mounting is supported (=borgtui mount=); the repository is exposed read-only
+over FUSE and =borgtui= blocks until it's unmounted (=fusermount3 -u <mountpoint>=).
+
+**WARNING**: lorentz support is not production grade yet. Please use it in conjunction with other backup providers.
 
 ** Appendix
 

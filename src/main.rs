@@ -464,6 +464,7 @@ async fn handle_action(
                 #[cfg(feature = "rustic")]
                 RepositoryKind::Rustic => RepositoryOptions::Rustic(Default::default()),
                 RepositoryKind::Restic => RepositoryOptions::Restic(Default::default()),
+                RepositoryKind::Lorentz => RepositoryOptions::Lorentz(Default::default()),
             };
 
             let mut new_repo = Repository::new(location.clone(), encryption.clone(), config);
@@ -519,6 +520,7 @@ async fn handle_action(
                 #[cfg(feature = "rustic")]
                 RepositoryKind::Rustic => RepositoryOptions::Rustic(Default::default()),
                 RepositoryKind::Restic => RepositoryOptions::Restic(Default::default()),
+                RepositoryKind::Lorentz => RepositoryOptions::Lorentz(Default::default()),
             };
             let repo = Repository::new(
                 repository.clone(),

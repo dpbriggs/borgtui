@@ -11,7 +11,7 @@ use std::{
 use crate::{
     backends::{
         backup_provider::BackupProvider, borg_provider::BorgProvider,
-        restic_provider::ResticProvider,
+        lorentz_provider::LorentzProvider, restic_provider::ResticProvider,
     },
     cli::PassphraseSource,
     types::{
@@ -110,6 +110,7 @@ pub(crate) enum RepositoryKind {
     #[cfg(feature = "rustic")]
     Rustic,
     Restic,
+    Lorentz,
 }
 
 impl std::fmt::Display for RepositoryKind {
@@ -119,6 +120,7 @@ impl std::fmt::Display for RepositoryKind {
             #[cfg(feature = "rustic")]
             RepositoryKind::Rustic => "rustic".to_string(),
             RepositoryKind::Restic => "restic".to_string(),
+            RepositoryKind::Lorentz => "lorentz".to_string(),
         };
         write!(f, "{sort}")
     }
@@ -137,6 +139,8 @@ impl FromStr for RepositoryKind {
             "Rustic" => Ok(RepositoryKind::Rustic),
             "restic" => Ok(RepositoryKind::Restic),
             "Restic" => Ok(RepositoryKind::Restic),
+            "lorentz" => Ok(RepositoryKind::Lorentz),
+            "Lorentz" => Ok(RepositoryKind::Lorentz),
             otherwise => Err(anyhow::anyhow!("Unknown repository kind: {otherwise}")),
         }
     }
@@ -172,6 +176,7 @@ impl ToLatestRepository for RepositoryV1 {
             #[cfg(feature = "rustic")]
             RepositoryKind::Rustic => RepositoryOptions::Rustic(Default::default()),
             RepositoryKind::Restic => RepositoryOptions::Restic(Default::default()),
+            RepositoryKind::Lorentz => RepositoryOptions::Lorentz(Default::default()),
         };
         Repository {
             path: self.path.clone(),
@@ -261,12 +266,20 @@ pub(crate) struct RusticOptions {}
 #[derive(Serialize, Deserialize, Debug, Clone, Default, PartialEq)]
 pub(crate) struct ResticOptions {}
 
+#[derive(Serialize, Deserialize, Debug, Clone, Default, PartialEq)]
+pub(crate) struct LorentzOptions {
+    /// Target pack size in bytes. `None` uses the lorentz default.
+    #[serde(default)]
+    pub(crate) pack_size: Option<u64>,
+}
+
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
 pub(crate) enum RepositoryOptions {
     BorgV1(BorgV1Options),
     #[cfg(feature = "rustic")]
     Rustic(RusticOptions),
     Restic(ResticOptions),
+    Lorentz(LorentzOptions),
 }
 
 impl RepositoryOptions {
@@ -295,6 +308,15 @@ impl RepositoryOptions {
             RepositoryOptions::Restic(options) => Ok(options.clone()),
             _ => Err(anyhow::anyhow!(
                 "restic_options called on non-restic repository"
+            )),
+        }
+    }
+
+    pub(crate) fn lorentz_options(&self) -> BorgResult<LorentzOptions> {
+        match self {
+            RepositoryOptions::Lorentz(options) => Ok(options.clone()),
+            _ => Err(anyhow::anyhow!(
+                "lorentz_options called on non-lorentz repository"
             )),
         }
     }
@@ -385,6 +407,11 @@ impl Repository {
         self.config.restic_options()
     }
 
+    #[allow(unused)]
+    pub(crate) fn lorentz_options(&self) -> BorgResult<LorentzOptions> {
+        self.config.lorentz_options()
+    }
+
     pub(crate) async fn list_archives(&self) -> BorgResult<RepositoryArchives> {
         self.backup_provider().list_archives(self).await
     }
@@ -436,6 +463,7 @@ impl Repository {
             #[cfg(feature = "rustic")]
             RepositoryOptions::Rustic(_) => Box::new(RusticProvider {}),
             RepositoryOptions::Restic(_) => Box::new(ResticProvider {}),
+            RepositoryOptions::Lorentz(_) => Box::new(LorentzProvider {}),
         }
     }
 
@@ -445,6 +473,7 @@ impl Repository {
             #[cfg(feature = "rustic")]
             RepositoryOptions::Rustic(_) => "Rustic",
             RepositoryOptions::Restic(_) => "Restic",
+            RepositoryOptions::Lorentz(_) => "Lorentz",
         }
     }
 }
@@ -1081,6 +1110,69 @@ mod tests {
   ]
 }
 "#;
+
+    const GOLDEN_V2_CONFIG_WITH_LORENTZ: &str = r#"
+{
+  "name": "dev",
+  "backup_paths": [
+    "/home/david/programming/collatz"
+  ],
+  "exclude_patterns": [
+    "**/tmp*"
+  ],
+  "exclude_caches": true,
+  "prune_options": {
+    "keep_daily": 2,
+    "keep_weekly": 1,
+    "keep_monthly": 1,
+    "keep_yearly": 1
+  },
+  "action_timeout_seconds": 30,
+  "repos": [
+    {
+      "path": "/home/david/borg-test-repo0",
+      "encryption": "None",
+      "disabled": false,
+      "config": {
+        "BorgV1": {
+          "rsh": "foobar"
+        }
+      }
+    },
+    {
+      "path": "/home/david/lorentz-test-repo",
+      "encryption": {
+        "Keyfile": "/home/david/.borg-passphrase"
+      },
+      "disabled": false,
+      "config": {
+        "Lorentz": {}
+      }
+    }
+  ]
+}
+"#;
+
+    #[test]
+    fn can_load_new_config_with_lorentz() {
+        let profile: Profile = serde_json::from_str(GOLDEN_V2_CONFIG_WITH_LORENTZ).unwrap();
+        assert!(profile.repositories()[1].borg_options().is_err());
+        let lorentz_options = profile.repositories()[1]
+            .lorentz_options()
+            .expect("should have lorentz options");
+        assert_eq!(lorentz_options.pack_size, None);
+        assert_eq!(profile.repositories()[1].repo_kind_name(), "Lorentz");
+    }
+
+    #[test]
+    fn lorentz_repository_kind_round_trips() {
+        let kind = RepositoryKind::from_str("lorentz").expect("lorentz is a known kind");
+        assert_eq!(kind.to_string(), "lorentz");
+        assert!(matches!(
+            RepositoryKind::from_str("Lorentz"),
+            Ok(RepositoryKind::Lorentz)
+        ));
+    }
 
     #[test]
     fn can_load_new_config_with_restic() {
