@@ -316,14 +316,18 @@ fn retention_config(prune_options: &PruneOptions) -> lorentz::store::RetentionCo
     }
 }
 
-/// Convert a snapshot's nanosecond timestamp into a `NaiveDateTime`.
+/// Convert a snapshot's nanosecond timestamp into a `NaiveDateTime` in
+/// **local** time, which is what the borg backend reports (borg's `start`
+/// is a local wall-clock time) and what the archive table shows without
+/// any zone: a snapshot taken at 21:00 must not be listed at 19:00.
 fn creation_date(time_ns: i64) -> chrono::NaiveDateTime {
     chrono::DateTime::from_timestamp(
         time_ns.div_euclid(1_000_000_000),
         time_ns.rem_euclid(1_000_000_000) as u32,
     )
     .unwrap_or_default()
-    .naive_utc()
+    .with_timezone(&chrono::Local)
+    .naive_local()
 }
 
 impl LorentzProvider {
@@ -509,8 +513,14 @@ impl BackupProvider for LorentzProvider {
         })
         .await??;
 
+        // lorentz lists newest first; borgtui's convention is borg's,
+        // oldest first with the newest last: the archive table reverses the
+        // list to put the newest at the top, and `borgtui list` shows the
+        // last N. Handing the list over as-is put the newest at the bottom
+        // and made `list` show the oldest.
         let archives = snapshots
             .into_iter()
+            .rev()
             .map(|snapshot| Archive {
                 name: snapshot.name,
                 creation_date: creation_date(snapshot.time),
@@ -980,6 +990,43 @@ mod tests {
             Some(&retention_config(&keep_one_of_each()))
         );
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// The list follows borg's order — oldest first, newest last — which
+    /// is what the archive table and `borgtui list` assume.
+    #[tokio::test]
+    async fn list_archives_puts_the_newest_last() {
+        let dir = test_dir("list-order");
+        let src = dir.join("src");
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::write(src.join("hello.txt"), b"hello").unwrap();
+        let (repo_dir, repo) = init_repo(&dir);
+        let first = take_snapshot(&repo_dir, "first", &src);
+        let second = take_snapshot(&repo_dir, "second", &src);
+        assert!(second.time > first.time);
+
+        let listed = LorentzProvider.list_archives(&repo).await.expect("list");
+        let names: Vec<_> = listed.archives.iter().map(|a| a.name.as_str()).collect();
+        assert_eq!(names, vec!["first", "second"]);
+        assert!(listed.archives[0].creation_date <= listed.archives[1].creation_date);
+        assert_eq!(listed.archives[1].creation_date, creation_date(second.time));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// The creation date is local wall-clock time, like the borg backend's.
+    #[test]
+    fn creation_date_is_local_time() {
+        use chrono::{Offset, TimeZone};
+        // 2024-03-09T07:05:00.5Z
+        let ns = 1_709_967_900_500_000_000_i64;
+        let utc = chrono::DateTime::from_timestamp(1_709_967_900, 500_000_000).unwrap();
+        let local = creation_date(ns);
+        let offset = chrono::Local
+            .offset_from_utc_datetime(&utc.naive_utc())
+            .fix()
+            .local_minus_utc();
+        assert_eq!(local, utc.naive_utc() + chrono::Duration::seconds(offset.into()));
+        assert_eq!(local, utc.with_timezone(&chrono::Local).naive_local());
     }
 
     /// A snapshot whose document cannot be read is reported, not dropped

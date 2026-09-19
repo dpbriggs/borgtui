@@ -384,7 +384,41 @@ struct MountPopup {
     input: InputFieldWithSuggestions,
     repo_or_archive: Option<String>,
     num_list_archives: usize,
+    /// Every `repo::archive` with its creation date, so that completion
+    /// can prefer the newest (see [`newest_archive_completion`]).
+    archives: Vec<(String, chrono::NaiveDateTime)>,
     is_done: bool,
+}
+
+/// Complete `input_buffer` to the **newest** archive it is a prefix of.
+///
+/// The suggestion list is alphabetical, and archive names carry their
+/// timestamp, so plain "first match" completion offered the *oldest*
+/// archive of a repository — the one nobody wants to mount. With this, an
+/// empty buffer completes to the newest archive of any repository, and
+/// `repo::` to the newest of that repository. Falls back to the first
+/// alphabetical match for input that is no prefix of any archive.
+fn newest_archive_completion(
+    archives: &[(String, chrono::NaiveDateTime)],
+    suggestions: &BTreeSet<String>,
+    input_buffer: &str,
+) -> Option<String> {
+    let newest = archives
+        .iter()
+        .filter(|(name, _)| name.starts_with(input_buffer))
+        .max_by_key(|(_, created)| *created)
+        .map(|(name, _)| name.clone())
+        .or_else(|| {
+            suggestions
+                .range(input_buffer.to_string()..)
+                .next()
+                .cloned()
+        })?;
+    if newest == input_buffer {
+        None
+    } else {
+        Some(newest)
+    }
 }
 
 impl MountPopup {
@@ -402,6 +436,7 @@ impl MountPopup {
             ),
             repo_or_archive: None,
             num_list_archives: 0,
+            archives: Vec::new(),
             is_done: false,
         }
     }
@@ -416,26 +451,35 @@ impl MountPopup {
             .sum();
         if num_list_archives != self.num_list_archives {
             self.num_list_archives = num_list_archives;
-            self.input
-                .update_suggestions(list_archives.iter().flat_map(|(repo, list_archive)| {
+            self.archives = list_archives
+                .iter()
+                .flat_map(|(repo, list_archive)| {
                     list_archive
                         .archives
                         .iter()
-                        .map(|archive| format!("{}::{}", repo.clone(), archive.name))
-                }));
+                        .map(move |archive| {
+                            (format!("{repo}::{}", archive.name), archive.creation_date)
+                        })
+                })
+                .collect();
+            self.input
+                .update_suggestions(self.archives.iter().map(|(name, _)| name.clone()));
+            // Preselect the newest archive: it is what the hint offers and
+            // what <TAB> fills in until the user types something else.
+            self.input.input_suggestion = newest_archive_completion(
+                &self.archives,
+                &self.input.suggestions,
+                &self.input.input_buffer,
+            );
         }
     }
 
     fn handle_key_repo_or_archive(&mut self, key: KeyEvent) {
+        let archives = &self.archives;
         let res = self.input.handle_key(
             key,
             |suggestions, input_buffer| {
-                if let Some(res) = suggestions.range(input_buffer.to_string()..).next() {
-                    if res != input_buffer {
-                        return Some(res.clone());
-                    }
-                }
-                None
+                newest_archive_completion(archives, suggestions, input_buffer)
             },
             |suggestions, input_buffer| suggestions.contains(input_buffer),
         );
@@ -483,6 +527,13 @@ impl Popup for MountPopup {
             }
             MountPopupSelectionState::Archive => {
                 self.update_list_archive_suggestions(list_archives);
+                let archives = &self.archives;
+                self.input.on_input_buffer_changed(
+                    |_| Ok(()),
+                    |suggestions, input_buffer| {
+                        newest_archive_completion(archives, suggestions, input_buffer)
+                    },
+                )?;
             }
             MountPopupSelectionState::MountPoint => {
                 self.input.update_suggestions(
@@ -1942,5 +1993,50 @@ impl BorgTui {
                 .split(top_left)[1];
             popup.draw(frame, corner);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn archives() -> Vec<(String, chrono::NaiveDateTime)> {
+        let at = |s: &str| chrono::NaiveDateTime::parse_from_str(s, "%Y-%m-%d %H:%M").unwrap();
+        vec![
+            ("/a::dev-2024-01-01".to_string(), at("2024-01-01 21:00")),
+            ("/a::dev-2024-01-03".to_string(), at("2024-01-03 21:00")),
+            ("/b::dev-2024-01-02".to_string(), at("2024-01-02 21:00")),
+        ]
+    }
+
+    #[test]
+    fn completion_prefers_the_newest_archive() {
+        let archives = archives();
+        let suggestions: BTreeSet<String> = archives.iter().map(|(n, _)| n.clone()).collect();
+        // Nothing typed: the newest archive anywhere, not the alphabetical first.
+        assert_eq!(
+            newest_archive_completion(&archives, &suggestions, ""),
+            Some("/a::dev-2024-01-03".to_string())
+        );
+        // A repository prefix: the newest of that repository.
+        assert_eq!(
+            newest_archive_completion(&archives, &suggestions, "/b::"),
+            Some("/b::dev-2024-01-02".to_string())
+        );
+        // A complete name completes to nothing.
+        assert_eq!(
+            newest_archive_completion(&archives, &suggestions, "/a::dev-2024-01-01"),
+            None
+        );
+    }
+
+    #[test]
+    fn completion_falls_back_to_the_alphabetical_first_match() {
+        // A repository whose archives are not known yet (the Repo state):
+        // the old behaviour, first suggestion at or after the input.
+        let suggestions: BTreeSet<String> = ["/a", "/b"].into_iter().map(String::from).collect();
+        assert_eq!(newest_archive_completion(&[], &suggestions, "/"), Some("/a".to_string()));
+        assert_eq!(newest_archive_completion(&[], &suggestions, "/a"), None);
+        assert_eq!(newest_archive_completion(&[], &suggestions, "/c"), None);
     }
 }
