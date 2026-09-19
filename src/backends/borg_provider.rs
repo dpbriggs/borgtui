@@ -34,6 +34,7 @@ impl From<BorgLibListRepository> for RepositoryArchives {
                     creation_date: archive.start,
                 })
                 .collect(),
+            warnings: Vec::new(),
         }
     }
 }

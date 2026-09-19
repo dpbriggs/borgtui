@@ -163,6 +163,7 @@ impl BackupProvider for ResticProvider {
         Ok(RepositoryArchives {
             path: repo.path(),
             archives,
+            warnings: Vec::new(),
         })
     }
 

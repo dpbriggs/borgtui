@@ -385,11 +385,21 @@ pub(crate) struct Archive {
 pub(crate) struct RepositoryArchives {
     pub(crate) path: String,
     pub(crate) archives: Vec<Archive>,
+    /// Problems found while listing that leave `archives` incomplete or
+    /// the repository worse off than it looks — an archive whose record
+    /// could not be read, a document the backend recovered from its backup
+    /// copy. Never silently dropped: "you have no backups" and "your
+    /// backup is damaged" must not look the same.
+    pub(crate) warnings: Vec<String>,
 }
 
 impl RepositoryArchives {
     #[cfg(feature = "rustic")]
     pub(crate) fn new(path: String, archives: Vec<Archive>) -> Self {
-        Self { path, archives }
+        Self {
+            path,
+            archives,
+            warnings: Vec::new(),
+        }
     }
 }

@@ -143,10 +143,51 @@ fn passphrase_from_repo(repo: &Repository) -> BorgResult<lorentz::SecretString> 
 }
 
 /// Open a lorentz repository. Must be called from a blocking context.
-fn open_repo(repo_loc: &str, passphrase: lorentz::SecretString) -> BorgResult<lorentz::Repository> {
-    lorentz::Repository::open(Path::new(repo_loc), passphrase)
+///
+/// Anything non-fatal lorentz noticed while opening — an index segment it
+/// had to skip, a document it recovered from its `.bak` mirror — goes to
+/// `progress` as a warning (lorentz DESIGN.md §20): the repository opened,
+/// but it is not as healthy as a silent open would suggest.
+fn open_repo(
+    repo_loc: &str,
+    passphrase: lorentz::SecretString,
+    progress: &(dyn Fn(lorentz::Progress) + Sync),
+) -> BorgResult<lorentz::Repository> {
+    let repo = lorentz::Repository::open(Path::new(repo_loc), passphrase)
         .map_err(anyhow::Error::new)
-        .with_context(|| format!("Failed to open lorentz repository {repo_loc}"))
+        .with_context(|| format!("Failed to open lorentz repository {repo_loc}"))?;
+    for warning in repo.open_warnings() {
+        progress(lorentz::Progress::Warning(warning.clone()));
+    }
+    Ok(repo)
+}
+
+/// Forward the documents lorentz had to read from their `.bak` mirror
+/// since the last call — the repository is down to its last copy of each
+/// (lorentz DESIGN.md §20). Operations that take a progress sink forward
+/// their own; this catches the ones raised by calls that have none
+/// (`snapshots_checked`, `forget`, …), so it is called after every
+/// operation.
+fn forward_degraded(repo: &lorentz::Repository, progress: &(dyn Fn(lorentz::Progress) + Sync)) {
+    for warning in repo.take_degraded_warnings() {
+        progress(lorentz::Progress::Warning(warning));
+    }
+}
+
+/// A progress sink that collects warnings and logs everything else, for
+/// operations with no command-response channel of their own.
+fn collect_warnings(repo_loc: &str, warnings: &Mutex<Vec<String>>, progress: lorentz::Progress) {
+    match progress {
+        lorentz::Progress::Warning(message) => {
+            tracing::warn!("lorentz {repo_loc}: {message}");
+            warnings
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .push(message);
+        }
+        lorentz::Progress::Message(message) => tracing::info!("lorentz {repo_loc}: {message}"),
+        _ => {}
+    }
 }
 
 /// Forward `lorentz::Progress` events into borgtui's command response channel.
@@ -300,8 +341,8 @@ impl LorentzProvider {
 
         let repo_loc_clone = repo_loc.clone();
         let report = tokio::task::spawn_blocking(move || {
-            let lorentz_repo = open_repo(&repo_loc_clone, passphrase)?;
-            lorentz_repo
+            let lorentz_repo = open_repo(&repo_loc_clone, passphrase, &progress)?;
+            let report = lorentz_repo
                 .check(
                     lorentz::CheckOptions {
                         repair,
@@ -310,7 +351,9 @@ impl LorentzProvider {
                     &progress,
                 )
                 .map_err(anyhow::Error::new)
-                .with_context(|| format!("Failed to check lorentz repository {repo_loc_clone}"))
+                .with_context(|| format!("Failed to check lorentz repository {repo_loc_clone}"));
+            forward_degraded(&lorentz_repo, &progress);
+            report
         })
         .await?;
 
@@ -379,7 +422,7 @@ impl BackupProvider for LorentzProvider {
         // the lorentz CLI describe the same outcome in the same words
         // instead of each synthesising its own.
         let handle = tokio::task::spawn_blocking(move || -> BorgResult<Vec<String>> {
-            let lorentz_repo = open_repo(&repo_loc_clone, passphrase)?;
+            let lorentz_repo = open_repo(&repo_loc_clone, passphrase, &progress)?;
             let (snapshot, maintenance) = lorentz_repo
                 .backup_with_report(
                     lorentz::BackupOptions {
@@ -395,6 +438,7 @@ impl BackupProvider for LorentzProvider {
                 )
                 .map_err(anyhow::Error::new)
                 .with_context(|| format!("Lorentz backup of {repo_loc_clone} failed"))?;
+            forward_degraded(&lorentz_repo, &progress);
             tracing::info!("Snapshot taken! {}", snapshot.id.to_hex());
             // Empty when the pass did nothing worth reporting, which is the
             // common case — a quiet maintenance run stays quiet.
@@ -439,12 +483,29 @@ impl BackupProvider for LorentzProvider {
         let repo_loc = repo.path();
         let passphrase = passphrase_from_repo(repo)?;
         let repo_loc_clone = repo_loc.clone();
-        let snapshots = tokio::task::spawn_blocking(move || -> BorgResult<_> {
-            let lorentz_repo = open_repo(&repo_loc_clone, passphrase)?;
-            lorentz_repo
-                .snapshots()
+        // `list_archives` has no command-response channel, so the warnings
+        // travel in the result (`RepositoryArchives::warnings`) and the
+        // caller shows them; they are logged here as well.
+        let (snapshots, warnings) = tokio::task::spawn_blocking(move || -> BorgResult<_> {
+            let warnings = Mutex::new(Vec::new());
+            let progress = |p| collect_warnings(&repo_loc_clone, &warnings, p);
+            let lorentz_repo = open_repo(&repo_loc_clone, passphrase, &progress)?;
+            // `snapshots_checked`, never `snapshots`: the latter drops every
+            // snapshot whose document fails to decode, and a repository
+            // whose only snapshot is damaged would then look exactly like
+            // one with no snapshots (lorentz DESIGN.md §20).
+            let (snapshots, unreadable) = lorentz_repo
+                .snapshots_checked()
                 .map_err(anyhow::Error::new)
-                .with_context(|| format!("Failed to list lorentz snapshots in {repo_loc_clone}"))
+                .with_context(|| format!("Failed to list lorentz snapshots in {repo_loc_clone}"))?;
+            for (id, e) in unreadable {
+                progress(lorentz::Progress::Warning(format!(
+                    "snapshot {id} is missing from this list: its document could not be \
+                     read ({e}); run `lorentz check`"
+                )));
+            }
+            forward_degraded(&lorentz_repo, &progress);
+            Ok((snapshots, warnings.into_inner().unwrap_or_else(|e| e.into_inner())))
         })
         .await??;
 
@@ -459,6 +520,7 @@ impl BackupProvider for LorentzProvider {
         Ok(RepositoryArchives {
             path: repo_loc,
             archives,
+            warnings,
         })
     }
 
@@ -536,15 +598,6 @@ impl BackupProvider for LorentzProvider {
             // From here until the mount returns, Ctrl-C/SIGTERM unmount
             // instead of killing the process (see `MountSignals`).
             let (_live, cancel) = signals.begin_mount();
-            let lorentz_repo = open_repo(&repo_loc_clone, passphrase)?;
-            tracing::info!(
-                "Mounting lorentz repo: {} at {}",
-                repo_loc_clone,
-                mountpoint.to_string_lossy()
-            );
-            tracing::info!(
-                "BorgTUI will block until the filesystem is unmounted (Ctrl-C unmounts it)."
-            );
             // A mount has no command-response channel of its own (this
             // task outlives the request), so the only things lorentz reports
             // while serving — an unreadable snapshot document it had to leave
@@ -559,8 +612,17 @@ impl BackupProvider for LorentzProvider {
                 }
                 _ => {}
             };
-            lorentz::mount::mount(
-                Arc::new(lorentz_repo),
+            let lorentz_repo = Arc::new(open_repo(&repo_loc_clone, passphrase, &log_progress)?);
+            tracing::info!(
+                "Mounting lorentz repo: {} at {}",
+                repo_loc_clone,
+                mountpoint.to_string_lossy()
+            );
+            tracing::info!(
+                "BorgTUI will block until the filesystem is unmounted (Ctrl-C unmounts it)."
+            );
+            let mounted = lorentz::mount::mount(
+                Arc::clone(&lorentz_repo),
                 &mountpoint,
                 lorentz::mount::MountOptions {
                     snapshot,
@@ -570,8 +632,9 @@ impl BackupProvider for LorentzProvider {
                 &log_progress,
             )
             .map_err(anyhow::Error::new)
-            .with_context(|| format!("Failed to mount lorentz repository {repo_loc_clone}"))?;
-            Ok(())
+            .with_context(|| format!("Failed to mount lorentz repository {repo_loc_clone}"));
+            forward_degraded(&lorentz_repo, &log_progress);
+            mounted
         });
 
         // Give the mount a moment to fail loudly (bad passphrase, missing
@@ -610,7 +673,7 @@ impl BackupProvider for LorentzProvider {
 
         let repo_loc_clone = repo_loc.clone();
         let result = tokio::task::spawn_blocking(move || -> BorgResult<()> {
-            let lorentz_repo = open_repo(&repo_loc_clone, passphrase)?;
+            let lorentz_repo = open_repo(&repo_loc_clone, passphrase, &progress)?;
             let policy = keep_policy(&prune_options);
             let outcome = lorentz_repo
                 .forget(&policy, false)
@@ -626,6 +689,7 @@ impl BackupProvider for LorentzProvider {
                 .gc(false, &progress)
                 .map_err(anyhow::Error::new)
                 .with_context(|| format!("Failed to garbage collect {repo_loc_clone}"))?;
+            forward_degraded(&lorentz_repo, &progress);
             Ok(())
         })
         .await?;
@@ -654,7 +718,7 @@ impl BackupProvider for LorentzProvider {
 
         let repo_loc_clone = repo_loc.clone();
         let result = tokio::task::spawn_blocking(move || -> BorgResult<()> {
-            let lorentz_repo = open_repo(&repo_loc_clone, passphrase)?;
+            let lorentz_repo = open_repo(&repo_loc_clone, passphrase, &progress)?;
             let stats = lorentz_repo
                 .gc(false, &progress)
                 .map_err(anyhow::Error::new)
@@ -665,6 +729,7 @@ impl BackupProvider for LorentzProvider {
                 stats.chunks_removed,
                 stats.packs_removed
             );
+            forward_degraded(&lorentz_repo, &progress);
             Ok(())
         })
         .await?;
@@ -914,6 +979,36 @@ mod tests {
             lorentz_repo.retention(),
             Some(&retention_config(&keep_one_of_each()))
         );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A snapshot whose document cannot be read is reported, not dropped
+    /// from the list: the two copies are destroyed and `list_archives`
+    /// returns the readable snapshot plus a warning naming the other.
+    #[tokio::test]
+    async fn list_archives_reports_an_unreadable_snapshot() {
+        let dir = test_dir("list-unreadable");
+        let src = dir.join("src");
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::write(src.join("hello.txt"), b"hello").unwrap();
+        let (repo_dir, repo) = init_repo(&dir);
+        let good = take_snapshot(&repo_dir, "good", &src);
+        let bad = take_snapshot(&repo_dir, "bad", &src);
+        let bad_doc = repo_dir.join("snapshots").join(bad.id.file_name());
+        for path in [bad_doc.clone(), bad_doc.with_extension("bak")] {
+            std::fs::write(&path, b"not a snapshot document").unwrap();
+        }
+
+        let listed = LorentzProvider.list_archives(&repo).await.expect("list");
+        let names: Vec<_> = listed.archives.iter().map(|a| a.name.as_str()).collect();
+        assert_eq!(names, vec!["good"]);
+        assert_eq!(listed.warnings.len(), 1, "warnings: {:?}", listed.warnings);
+        assert!(
+            listed.warnings[0].contains(&bad.id.to_hex()),
+            "the warning names the damaged snapshot: {}",
+            listed.warnings[0]
+        );
+        assert!(!listed.warnings[0].contains(&good.id.to_hex()));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

@@ -132,6 +132,11 @@ async fn handle_tui_command(
             tokio::spawn(async move {
                 match repo.list_archives().await {
                     Ok(res) => {
+                        // A damaged archive record must reach the user, not
+                        // only the log: the list below is missing it.
+                        for warning in &res.warnings {
+                            send_error!(command_response_send, format!("[{}] {}", repo, warning));
+                        }
                         if let Err(e) = command_response_send
                             .send(CommandResponse::ListArchiveResult(res))
                             .await
@@ -602,6 +607,9 @@ async fn handle_action(
                         continue;
                     }
                 };
+                for warning in &list_archives_per_repo.warnings {
+                    warn!("{}: {}", repo.path(), warning);
+                }
                 let mut to_skip = 0;
                 if !all {
                     to_skip = list_archives_per_repo.archives.len().saturating_sub(count);

@@ -1686,11 +1686,18 @@ impl BorgTui {
             repos_with_archives.into_iter().zip(areas.as_ref())
         {
             let archive_rows = match list_archive {
+                // Damage first, in red, and kept on screen: an archive whose
+                // record could not be read is missing from the rows below,
+                // and a list that merely looked shorter would read as "you
+                // have fewer backups" rather than "your backup is damaged".
                 Some(list_archive) => list_archive
-                    .archives
+                    .warnings
                     .iter()
-                    .rev()
-                    .map(|archive| {
+                    .map(|warning| {
+                        Row::new([Cell::from("DAMAGED"), Cell::from(warning.clone())])
+                            .style(Style::default().fg(Color::Red))
+                    })
+                    .chain(list_archive.archives.iter().rev().map(|archive| {
                         Row::new([
                             Cell::from(format!(
                                 "{}",
@@ -1698,7 +1705,7 @@ impl BorgTui {
                             )),
                             Cell::from(archive.name.clone()),
                         ])
-                    })
+                    }))
                     .collect::<Vec<_>>(),
                 None => {
                     let cell = if repo_disabled {
