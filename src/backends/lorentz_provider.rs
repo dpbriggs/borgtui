@@ -392,6 +392,20 @@ impl BackupProvider for LorentzProvider {
                 mountpoint.to_string_lossy()
             );
             tracing::info!("BorgTUI will block until the filesystem is unmounted.");
+            // A mount has no command-response channel of its own (this
+            // task outlives the request), so the only things lorentz reports
+            // while serving — an unreadable snapshot document it had to leave
+            // out, say — go to the log. Warnings are logged at warn level so
+            // they are never silently dropped.
+            let log_progress = |p: lorentz::Progress| match p {
+                lorentz::Progress::Warning(message) => {
+                    tracing::warn!("lorentz mount {}: {}", repo_loc_clone, message)
+                }
+                lorentz::Progress::Message(message) => {
+                    tracing::info!("lorentz mount {}: {}", repo_loc_clone, message)
+                }
+                _ => {}
+            };
             lorentz::mount::mount(
                 Arc::new(lorentz_repo),
                 &mountpoint,
@@ -400,6 +414,7 @@ impl BackupProvider for LorentzProvider {
                     ..Default::default()
                 },
                 Arc::new(AtomicBool::new(false)),
+                &log_progress,
             )
             .map_err(anyhow::Error::new)
             .with_context(|| format!("Failed to mount lorentz repository {repo_loc_clone}"))?;
