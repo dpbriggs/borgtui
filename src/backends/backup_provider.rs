@@ -9,6 +9,10 @@ use crate::types::{BorgResult, CommandResponseSender, RepositoryArchives};
 
 #[async_trait]
 pub(crate) trait BackupProvider: Send {
+    /// `prune_options` are the profile's retention rules. A backend whose
+    /// repository prunes itself (lorentz applies them in the maintenance
+    /// pass after every backup) needs them per run; borg and restic prune
+    /// only through the separate `prune` action and ignore them here.
     #[allow(clippy::too_many_arguments)]
     async fn create_backup(
         &self,
@@ -19,13 +23,18 @@ pub(crate) trait BackupProvider: Send {
         repo: Repository,
         progress_channel: CommandResponseSender,
         completion_semaphore: Arc<Semaphore>,
+        prune_options: PruneOptions,
     ) -> BorgResult<()>;
     async fn list_archives(&self, repo: &Repository) -> BorgResult<RepositoryArchives>;
+    /// `prune_options` are stored in the repository where the backend
+    /// supports it, so a backup taken outside borgtui prunes by the same
+    /// rules.
     async fn init_repo(
         &self,
         repo_loc: String,
         passphrase: Option<Passphrase>,
         config: RepositoryOptions,
+        prune_options: PruneOptions,
     ) -> BorgResult<()>;
     async fn mount(
         &self,

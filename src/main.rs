@@ -469,7 +469,7 @@ async fn handle_action(
 
             let mut new_repo = Repository::new(location.clone(), encryption.clone(), config);
             new_repo.set_passphrase(encryption, passphrase)?;
-            new_repo.init().await?;
+            new_repo.init(profile.prune_options()).await?;
             profile.add_repository(new_repo);
             profile.save_profile().await?;
             info!("Initialized Repository '{}' in {}", location, profile);

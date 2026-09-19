@@ -14,7 +14,7 @@ use tracing::info;
 
 use crate::{
     borgtui::CommandResponse,
-    profiles::{Passphrase, Repository, RepositoryOptions},
+    profiles::{Passphrase, PruneOptions, Repository, RepositoryOptions},
     types::{
         send_check_complete, send_check_progress, send_error, send_info, take_repo_lock, Archive,
         BackupCreateProgress, BackupCreationProgress, BorgResult, CommandResponseSender,
@@ -160,6 +160,8 @@ impl BackupProvider for BorgProvider {
         repo: Repository,
         progress_channel: CommandResponseSender,
         completion_semaphore: std::sync::Arc<tokio::sync::Semaphore>,
+        // borg prunes only through the `prune` action.
+        _prune_options: PruneOptions,
     ) -> BorgResult<()> {
         // CreateOptions
         let backup_paths = backup_paths
@@ -256,6 +258,7 @@ impl BackupProvider for BorgProvider {
         repo_loc: String,
         passphrase: Option<Passphrase>,
         config: RepositoryOptions,
+        _prune_options: PruneOptions,
     ) -> BorgResult<()> {
         let encryption_mode = match passphrase {
             Some(passphrase) => EncryptionMode::Repokey(passphrase.inner()),

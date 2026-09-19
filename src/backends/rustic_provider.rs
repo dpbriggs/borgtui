@@ -267,6 +267,8 @@ impl BackupProvider for RusticProvider {
         repo: Repository,
         progress_channel: CommandResponseSender,
         completion_semaphore: Arc<Semaphore>,
+        // Prunes only through the `prune` action.
+        _prune_options: PruneOptions,
     ) -> BorgResult<()> {
         let backup_paths: Vec<_> = backup_paths
             .iter()
@@ -380,6 +382,7 @@ impl BackupProvider for RusticProvider {
         repo_loc: String,
         passphrase: Option<Passphrase>,
         _config: RepositoryOptions,
+        _prune_options: PruneOptions,
     ) -> BorgResult<()> {
         let passphrase = match passphrase {
             Some(passphrase) => passphrase,

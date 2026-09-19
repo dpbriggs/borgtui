@@ -47,6 +47,8 @@ impl BackupProvider for ResticProvider {
         repo: Repository,
         progress_channel: CommandResponseSender,
         completion_semaphore: Arc<Semaphore>,
+        // Prunes only through the `prune` action.
+        _prune_options: PruneOptions,
     ) -> BorgResult<()> {
         let passphrase = repo
             .get_passphrase()?
@@ -169,6 +171,7 @@ impl BackupProvider for ResticProvider {
         repo_loc: String,
         passphrase: Option<Passphrase>,
         _config: RepositoryOptions,
+        _prune_options: PruneOptions,
     ) -> BorgResult<()> {
         let passphrase =
             passphrase.ok_or_else(|| anyhow!("Restic requires a password for initialization."))?;

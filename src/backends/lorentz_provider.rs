@@ -247,6 +247,34 @@ fn check_progress_forwarder(
     }
 }
 
+/// The profile's retention rules as the policy lorentz applies.
+///
+/// One place for both the `prune` action and the maintenance pass after
+/// every backup, so the two can never disagree about what the profile
+/// means.
+fn keep_policy(prune_options: &PruneOptions) -> lorentz::policy::KeepPolicy {
+    lorentz::policy::KeepPolicy {
+        daily: Some(u32::from(prune_options.keep_daily.get())),
+        weekly: Some(u32::from(prune_options.keep_weekly.get())),
+        monthly: Some(u32::from(prune_options.keep_monthly.get())),
+        yearly: Some(u32::from(prune_options.keep_yearly.get())),
+        ..Default::default()
+    }
+}
+
+/// The same rules in the form `config.json` stores, for
+/// `Repository::set_retention`.
+fn retention_config(prune_options: &PruneOptions) -> lorentz::store::RetentionConfig {
+    let policy = keep_policy(prune_options);
+    lorentz::store::RetentionConfig {
+        keep_daily: policy.daily,
+        keep_weekly: policy.weekly,
+        keep_monthly: policy.monthly,
+        keep_yearly: policy.yearly,
+        ..Default::default()
+    }
+}
+
 /// Convert a snapshot's nanosecond timestamp into a `NaiveDateTime`.
 fn creation_date(time_ns: i64) -> chrono::NaiveDateTime {
     chrono::DateTime::from_timestamp(
@@ -321,6 +349,7 @@ impl BackupProvider for LorentzProvider {
         repo: Repository,
         progress_channel: CommandResponseSender,
         completion_semaphore: Arc<Semaphore>,
+        prune_options: PruneOptions,
     ) -> BorgResult<()> {
         let passphrase = passphrase_from_repo(&repo)?;
         let repo_loc = repo.path();
@@ -334,6 +363,14 @@ impl BackupProvider for LorentzProvider {
 
         let progress = progress_forwarder(progress_channel.clone(), repo_loc.clone());
         let repo_loc_clone = repo_loc.clone();
+        // The profile's rules go with every run (lorentz DESIGN.md §19):
+        // the maintenance pass after the snapshot applies them, and
+        // without them a repository whose config.json stores no policy
+        // forgets nothing, however many snapshots pile up. Snapshots the
+        // policy drops leave the list at once and wait out lorentz' grace
+        // period (`lorentz snapshots --forgotten`, `lorentz undelete`)
+        // before their space is reclaimed.
+        let retention = keep_policy(&prune_options);
         // `backup_with_report`, not `backup`: lorentz runs its automatic
         // maintenance pass after the snapshot is durable, and `backup`
         // discards what it did. The report is rendered below through
@@ -351,6 +388,7 @@ impl BackupProvider for LorentzProvider {
                         excludes,
                         exclude_caches,
                         background: true,
+                        retention: Some(retention),
                         ..Default::default()
                     },
                     &progress,
@@ -429,13 +467,14 @@ impl BackupProvider for LorentzProvider {
         repo_loc: String,
         passphrase: Option<Passphrase>,
         config: RepositoryOptions,
+        prune_options: PruneOptions,
     ) -> BorgResult<()> {
         let passphrase = lorentz_passphrase(passphrase)?;
         let options = config.lorentz_options()?;
         let repo_loc_clone = repo_loc.clone();
         tokio::task::spawn_blocking(move || -> BorgResult<()> {
             let defaults = lorentz::InitOptions::default();
-            lorentz::Repository::init(
+            let mut lorentz_repo = lorentz::Repository::init(
                 Path::new(&repo_loc_clone),
                 passphrase,
                 lorentz::InitOptions {
@@ -445,6 +484,15 @@ impl BackupProvider for LorentzProvider {
             )
             .map_err(anyhow::Error::new)
             .with_context(|| format!("Failed to initialize lorentz repository {repo_loc_clone}"))?;
+            // Stored in config.json so that a plain `lorentz backup` from
+            // cron prunes by the profile's rules too, not only a backup
+            // taken through borgtui (which passes them per run anyway).
+            lorentz_repo
+                .set_retention(Some(retention_config(&prune_options)))
+                .map_err(anyhow::Error::new)
+                .with_context(|| {
+                    format!("Failed to store the retention policy in {repo_loc_clone}")
+                })?;
             Ok(())
         })
         .await??;
@@ -563,13 +611,7 @@ impl BackupProvider for LorentzProvider {
         let repo_loc_clone = repo_loc.clone();
         let result = tokio::task::spawn_blocking(move || -> BorgResult<()> {
             let lorentz_repo = open_repo(&repo_loc_clone, passphrase)?;
-            let policy = lorentz::policy::KeepPolicy {
-                daily: Some(prune_options.keep_daily.get() as u32),
-                weekly: Some(prune_options.keep_weekly.get() as u32),
-                monthly: Some(prune_options.keep_monthly.get() as u32),
-                yearly: Some(prune_options.keep_yearly.get() as u32),
-                ..Default::default()
-            };
+            let policy = keep_policy(&prune_options);
             let outcome = lorentz_repo
                 .forget(&policy, false)
                 .map_err(anyhow::Error::new)
@@ -812,6 +854,131 @@ mod tests {
         assert!(
             wait_until(Duration::from_secs(10), || signals.idle.load(Ordering::SeqCst)),
             "the mount thread has returned"
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    fn keep_one_of_each() -> PruneOptions {
+        let one = std::num::NonZeroU16::new(1).unwrap();
+        PruneOptions {
+            keep_daily: one,
+            keep_weekly: one,
+            keep_monthly: one,
+            keep_yearly: one,
+        }
+    }
+
+    #[test]
+    fn keep_policy_carries_every_profile_rule() {
+        let options = PruneOptions {
+            keep_daily: std::num::NonZeroU16::new(2).unwrap(),
+            keep_weekly: std::num::NonZeroU16::new(3).unwrap(),
+            keep_monthly: std::num::NonZeroU16::new(4).unwrap(),
+            keep_yearly: std::num::NonZeroU16::new(5).unwrap(),
+        };
+        let policy = keep_policy(&options);
+        assert_eq!(policy.daily, Some(2));
+        assert_eq!(policy.weekly, Some(3));
+        assert_eq!(policy.monthly, Some(4));
+        assert_eq!(policy.yearly, Some(5));
+        // Rules the profile has no notion of stay unset rather than
+        // silently keeping (or dropping) anything.
+        assert_eq!(policy.last, None);
+        assert_eq!(policy.hourly, None);
+        assert_eq!(policy.within_secs, None);
+        assert_eq!(policy.name, None);
+        assert_eq!(policy.host, None);
+        // The stored form says the same thing.
+        assert_eq!(retention_config(&options).to_policy().unwrap(), policy);
+    }
+
+    /// `init_repo` stores the profile's rules in the repository, so a
+    /// `lorentz backup` taken outside borgtui prunes by them as well.
+    #[tokio::test]
+    async fn init_repo_stores_the_retention_policy() {
+        let dir = test_dir("init-retention");
+        let repo_dir = dir.join("repo");
+        LorentzProvider
+            .init_repo(
+                repo_dir.to_string_lossy().to_string(),
+                Some(PASSPHRASE.into()),
+                RepositoryOptions::Lorentz(Default::default()),
+                keep_one_of_each(),
+            )
+            .await
+            .expect("init");
+        let lorentz_repo =
+            lorentz::Repository::open(&repo_dir, lorentz::SecretString::from(PASSPHRASE))
+                .expect("open");
+        assert_eq!(
+            lorentz_repo.retention(),
+            Some(&retention_config(&keep_one_of_each()))
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Run `create_backup` to completion, returning what it sent.
+    async fn run_backup(repo: &Repository, prune_options: PruneOptions) -> Vec<CommandResponse> {
+        let (sender, mut receiver) = tokio::sync::mpsc::channel(64);
+        let semaphore = Arc::new(Semaphore::new(0));
+        LorentzProvider
+            .create_backup(
+                format!("snap-{}", Instant::now().elapsed().as_nanos()),
+                &[repo_source(repo)],
+                &[],
+                false,
+                repo.clone(),
+                sender,
+                Arc::clone(&semaphore),
+                prune_options,
+            )
+            .await
+            .expect("create_backup");
+        // The completion permit is added after the last message is sent.
+        let _done = semaphore.acquire().await.expect("completion permit");
+        let mut responses = Vec::new();
+        while let Some(response) = receiver.recv().await {
+            responses.push(response);
+        }
+        responses
+    }
+
+    /// The directory the test repository backs up: `<dir>/src` next to it.
+    fn repo_source(repo: &Repository) -> PathBuf {
+        Path::new(&repo.path()).parent().unwrap().join("src")
+    }
+
+    /// A backup through borgtui applies the profile's retention rules: with
+    /// "keep one of each", the second backup of the day forgets the first,
+    /// which was never the case while `create_backup` passed no policy.
+    #[tokio::test]
+    async fn create_backup_applies_the_profile_retention() {
+        let dir = test_dir("backup-retention");
+        let src = dir.join("src");
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::write(src.join("hello.txt"), b"hello").unwrap();
+        let (repo_dir, repo) = init_repo(&dir);
+
+        run_backup(&repo, keep_one_of_each()).await;
+        let responses = run_backup(&repo, keep_one_of_each()).await;
+        let errors: Vec<_> = responses
+            .iter()
+            .filter_map(|r| match r {
+                CommandResponse::Error(e) => Some(e.clone()),
+                _ => None,
+            })
+            .collect();
+        assert!(errors.is_empty(), "backup reported errors: {errors:?}");
+
+        let lorentz_repo =
+            lorentz::Repository::open(&repo_dir, lorentz::SecretString::from(PASSPHRASE))
+                .expect("open");
+        let (snapshots, unreadable) = lorentz_repo.snapshots_checked().expect("snapshots");
+        assert!(unreadable.is_empty());
+        assert_eq!(
+            snapshots.len(),
+            1,
+            "the older snapshot of the day is forgotten by the maintenance pass"
         );
         std::fs::remove_dir_all(&dir).unwrap();
     }

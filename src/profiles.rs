@@ -416,9 +416,14 @@ impl Repository {
         self.backup_provider().list_archives(self).await
     }
 
-    pub(crate) async fn init(&self) -> BorgResult<()> {
+    pub(crate) async fn init(&self, prune_options: PruneOptions) -> BorgResult<()> {
         self.backup_provider()
-            .init_repo(self.path(), self.get_passphrase()?, self.config.clone())
+            .init_repo(
+                self.path(),
+                self.get_passphrase()?,
+                self.config.clone(),
+                prune_options,
+            )
             .await?;
         Ok(())
     }
@@ -708,6 +713,7 @@ impl Profile {
                     repo.clone(),
                     progress_channel.clone(),
                     completion_semaphore.clone(),
+                    self.prune_options(),
                 )
                 .await?;
         }
