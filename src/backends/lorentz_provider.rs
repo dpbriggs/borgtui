@@ -6,7 +6,10 @@
 //! `CommandResponseSender` with `blocking_send`.
 use std::{
     path::{Path, PathBuf},
-    sync::{atomic::AtomicBool, Arc, Mutex},
+    sync::{
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+        Arc, Mutex, OnceLock,
+    },
     time::{Duration, Instant},
 };
 
@@ -33,6 +36,102 @@ const MOUNT_READINESS_WAIT: Duration = Duration::from_millis(500);
 const LORENTZ_PASSPHRASE_REQUIRED: &str = "Lorentz repositories require a password! Please check your configuration using `borgtui config-path`";
 
 pub(crate) struct LorentzProvider;
+
+/// Signal wiring shared by every lorentz mount in this process.
+///
+/// A lorentz mount is served in-process on a blocking thread (the library
+/// has no daemon), so a foreground `borgtui mount` lives exactly as long as
+/// that thread. Without this, Ctrl-C killed the process with the FUSE
+/// session still open, which leaves the mountpoint as a dead endpoint
+/// ("Transport endpoint is not connected") until `fusermount3 -u`.
+///
+/// While at least one mount is live, SIGINT and SIGTERM set the cancel flag
+/// that `lorentz::mount::mount` polls: the mount is torn down cleanly, the
+/// thread returns and the process exits normally. A second signal while the
+/// mounts are still winding down terminates the process the old way (exit
+/// 130 / 143), so an impatient user is never trapped. With no mount live the
+/// signals keep their default effect, so the TUI and every other command
+/// still die on SIGTERM as before.
+///
+/// The handlers are plain OS signal handlers (`signal_hook::flag`) rather
+/// than `tokio::signal`, deliberately: by the time Ctrl-C arrives at a
+/// foreground `borgtui mount`, `main` has already left `block_on` and is
+/// waiting in the runtime's drop for the mount thread — the async scheduler
+/// is gone, and a tokio task would never see the signal.
+struct MountSignals {
+    /// Set by the first SIGINT/SIGTERM while a mount is live; every live
+    /// mount shares it as its cancel flag.
+    cancel: Arc<AtomicBool>,
+    /// True while no lorentz mount is live: the signals then terminate the
+    /// process exactly as they would with no handler installed.
+    idle: Arc<AtomicBool>,
+    /// Number of live mounts (see [`MountGuard`]).
+    live: AtomicUsize,
+}
+
+/// A live lorentz mount, for [`MountSignals`]' accounting. Held on the mount
+/// thread from before `open` until `lorentz::mount::mount` returns.
+struct MountGuard(&'static MountSignals);
+
+impl MountSignals {
+    /// The process-wide instance, installing the handlers on first use.
+    fn get() -> BorgResult<&'static MountSignals> {
+        static SIGNALS: OnceLock<std::io::Result<MountSignals>> = OnceLock::new();
+        match SIGNALS.get_or_init(MountSignals::install) {
+            Ok(signals) => Ok(signals),
+            Err(e) => Err(anyhow!("Failed to install the signal handlers that unmount on Ctrl-C: {e}")),
+        }
+    }
+
+    fn install() -> std::io::Result<MountSignals> {
+        use signal_hook::consts::{SIGINT, SIGTERM};
+        let cancel = Arc::new(AtomicBool::new(false));
+        let idle = Arc::new(AtomicBool::new(true));
+        for (signal, exit_code) in [(SIGINT, 130), (SIGTERM, 143)] {
+            // signal-hook runs the actions for a signal in registration
+            // order, and none of them "consumes" the signal, so the order
+            // here is the whole logic:
+            // 1. no mount live: behave as if no handler were installed;
+            signal_hook::flag::register_conditional_default(signal, Arc::clone(&idle))?;
+            // 2. already cancelling (a second Ctrl-C): give up and exit;
+            signal_hook::flag::register_conditional_shutdown(
+                signal,
+                exit_code,
+                Arc::clone(&cancel),
+            )?;
+            // 3. otherwise: ask the live mounts to unmount.
+            signal_hook::flag::register(signal, Arc::clone(&cancel))?;
+        }
+        Ok(MountSignals {
+            cancel,
+            idle,
+            live: AtomicUsize::new(0),
+        })
+    }
+
+    /// Account for a mount that is about to start. Returns the guard that
+    /// ends it, and the cancel flag to hand to `lorentz::mount::mount`.
+    fn begin_mount(&'static self) -> (MountGuard, Arc<AtomicBool>) {
+        if self.live.fetch_add(1, Ordering::SeqCst) == 0 {
+            // First live mount. A cancel left over from an earlier mount in
+            // this process must not unmount this one straight away, so
+            // clear it *before* handing the signals over: a signal landing
+            // between the two stores still terminates, one landing after
+            // them cancels, and none is lost.
+            self.cancel.store(false, Ordering::SeqCst);
+            self.idle.store(false, Ordering::SeqCst);
+        }
+        (MountGuard(self), Arc::clone(&self.cancel))
+    }
+}
+
+impl Drop for MountGuard {
+    fn drop(&mut self) {
+        if self.0.live.fetch_sub(1, Ordering::SeqCst) == 1 {
+            self.0.idle.store(true, Ordering::SeqCst);
+        }
+    }
+}
 
 fn lorentz_passphrase(passphrase: Option<Passphrase>) -> BorgResult<lorentz::SecretString> {
     let passphrase = passphrase.ok_or_else(|| anyhow!(LORENTZ_PASSPHRASE_REQUIRED))?;
@@ -382,16 +481,22 @@ impl BackupProvider for LorentzProvider {
             .map(|snapshot| snapshot.to_string());
 
         let repo_loc_clone = repo_loc.clone();
+        let signals = MountSignals::get()?;
         // `lorentz::mount::mount` blocks until the filesystem is unmounted, so
         // this handle is deliberately never awaited to completion.
         let handle = tokio::task::spawn_blocking(move || -> BorgResult<()> {
+            // From here until the mount returns, Ctrl-C/SIGTERM unmount
+            // instead of killing the process (see `MountSignals`).
+            let (_live, cancel) = signals.begin_mount();
             let lorentz_repo = open_repo(&repo_loc_clone, passphrase)?;
             tracing::info!(
                 "Mounting lorentz repo: {} at {}",
                 repo_loc_clone,
                 mountpoint.to_string_lossy()
             );
-            tracing::info!("BorgTUI will block until the filesystem is unmounted.");
+            tracing::info!(
+                "BorgTUI will block until the filesystem is unmounted (Ctrl-C unmounts it)."
+            );
             // A mount has no command-response channel of its own (this
             // task outlives the request), so the only things lorentz reports
             // while serving — an unreadable snapshot document it had to leave
@@ -413,7 +518,7 @@ impl BackupProvider for LorentzProvider {
                     snapshot,
                     ..Default::default()
                 },
-                Arc::new(AtomicBool::new(false)),
+                cancel,
                 &log_progress,
             )
             .map_err(anyhow::Error::new)
@@ -551,5 +656,192 @@ impl BackupProvider for LorentzProvider {
         progress_channel: CommandResponseSender,
     ) -> BorgResult<bool> {
         self.check_inner(repo, true, progress_channel).await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::os::unix::fs::MetadataExt;
+
+    use super::*;
+    use crate::profiles::Encryption;
+
+    const PASSPHRASE: &str = "test-passphrase";
+
+    /// A fresh scratch directory under the crate's own `target/`, never
+    /// `/tmp` (lorentz TRAPS.md: `/tmp` is tmpfs on many systems and behaves
+    /// differently from a real filesystem).
+    fn test_dir(name: &str) -> PathBuf {
+        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("target")
+            .join("test-tmp")
+            .join(format!("{name}-{}", std::process::id()));
+        // Left over from an earlier, interrupted run; absent is the normal case.
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create test dir");
+        dir
+    }
+
+    /// Initialise a lorentz repository in `dir/repo` (cheap KDF) and the
+    /// borgtui `Repository` that points at it.
+    fn init_repo(dir: &Path) -> (PathBuf, Repository) {
+        let repo_dir = dir.join("repo");
+        lorentz::Repository::init(
+            &repo_dir,
+            lorentz::SecretString::from(PASSPHRASE),
+            lorentz::InitOptions {
+                kdf: Some(lorentz::crypto::KdfParams::with_random_salt(8 * 1024, 1, 1)),
+                ..Default::default()
+            },
+        )
+        .expect("init lorentz repository");
+        let repo = Repository::new(
+            repo_dir.to_string_lossy().to_string(),
+            Encryption::Raw(PASSPHRASE.into()),
+            RepositoryOptions::Lorentz(Default::default()),
+        );
+        (repo_dir, repo)
+    }
+
+    /// Back up `src` into the repository at `repo_dir` as snapshot `name`.
+    fn take_snapshot(repo_dir: &Path, name: &str, src: &Path) -> lorentz::Snapshot {
+        let lorentz_repo =
+            lorentz::Repository::open(repo_dir, lorentz::SecretString::from(PASSPHRASE))
+                .expect("open lorentz repository");
+        lorentz_repo
+            .backup(
+                lorentz::BackupOptions {
+                    name: Some(name.to_string()),
+                    paths: vec![src.to_path_buf()],
+                    maintain: false,
+                    ..Default::default()
+                },
+                &lorentz::progress::silent,
+            )
+            .expect("backup")
+    }
+
+    /// Whether `path` is the root of a mounted filesystem: its device
+    /// differs from its parent's.
+    fn is_mountpoint(path: &Path) -> bool {
+        let parent = path.parent().expect("mountpoint has a parent");
+        match (std::fs::metadata(path), std::fs::metadata(parent)) {
+            (Ok(here), Ok(above)) => here.dev() != above.dev(),
+            _ => false,
+        }
+    }
+
+    fn wait_until(deadline: Duration, mut condition: impl FnMut() -> bool) -> bool {
+        let deadline = Instant::now() + deadline;
+        while !condition() {
+            if Instant::now() >= deadline {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        true
+    }
+
+    /// The signal tests share one process-wide flag, so they must not run
+    /// concurrently.
+    static SIGNAL_TESTS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+    /// A foreground mount is unmounted by SIGINT instead of being left as a
+    /// dead endpoint. Run with `cargo test -- --ignored`.
+    #[tokio::test]
+    #[ignore = "requires a working /dev/fuse and fusermount3"]
+    async fn sigint_unmounts_a_live_mount() {
+        let _serial = SIGNAL_TESTS.lock().await;
+        let dir = test_dir("mount-sigint");
+        let src = dir.join("src");
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::write(src.join("hello.txt"), b"hello").unwrap();
+        let (repo_dir, repo) = init_repo(&dir);
+        take_snapshot(&repo_dir, "one", &src);
+        let mountpoint = dir.join("mnt");
+
+        LorentzProvider
+            .mount(&repo, repo.path(), mountpoint.clone())
+            .await
+            .expect("mount");
+        assert!(
+            wait_until(Duration::from_secs(10), || is_mountpoint(&mountpoint)),
+            "the mount is serving"
+        );
+
+        signal_hook::low_level::raise(signal_hook::consts::SIGINT).expect("raise SIGINT");
+        assert!(
+            wait_until(Duration::from_secs(10), || !is_mountpoint(&mountpoint)),
+            "SIGINT unmounts the filesystem"
+        );
+        let signals = MountSignals::get().unwrap();
+        assert!(
+            wait_until(Duration::from_secs(10), || signals.idle.load(Ordering::SeqCst)),
+            "the mount thread has returned"
+        );
+        // The mountpoint is an ordinary, readable directory again.
+        std::fs::read_dir(&mountpoint).expect("mountpoint readable after unmount");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// `unmount` (`fusermount3 -u`) still ends the mount from outside, and
+    /// the signal accounting notices the mount thread returning.
+    #[tokio::test]
+    #[ignore = "requires a working /dev/fuse and fusermount3"]
+    async fn unmount_action_ends_a_live_mount() {
+        let _serial = SIGNAL_TESTS.lock().await;
+        let dir = test_dir("mount-unmount");
+        let src = dir.join("src");
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::write(src.join("hello.txt"), b"hello").unwrap();
+        let (repo_dir, repo) = init_repo(&dir);
+        take_snapshot(&repo_dir, "one", &src);
+        let mountpoint = dir.join("mnt");
+
+        LorentzProvider
+            .mount(&repo, repo.path(), mountpoint.clone())
+            .await
+            .expect("mount");
+        assert!(
+            wait_until(Duration::from_secs(10), || is_mountpoint(&mountpoint)),
+            "the mount is serving"
+        );
+        LorentzProvider.unmount(mountpoint.clone()).await.expect("unmount");
+        assert!(!is_mountpoint(&mountpoint), "unmounted");
+        let signals = MountSignals::get().unwrap();
+        assert!(
+            wait_until(Duration::from_secs(10), || signals.idle.load(Ordering::SeqCst)),
+            "the mount thread has returned"
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// The signal handlers only cancel while a mount is live, and a mount
+    /// never starts already cancelled by a signal meant for an earlier one.
+    #[test]
+    fn signals_cancel_only_while_a_mount_is_live() {
+        let _serial = SIGNAL_TESTS.blocking_lock();
+        let signals = MountSignals::get().expect("signal handlers install");
+        assert!(signals.idle.load(Ordering::SeqCst));
+        {
+            let (_live, cancel) = signals.begin_mount();
+            assert!(!signals.idle.load(Ordering::SeqCst));
+            assert!(!cancel.load(Ordering::SeqCst));
+            // Delivered to this thread and handled before `raise` returns;
+            // with a mount live it sets the flag instead of terminating the
+            // test binary.
+            signal_hook::low_level::raise(signal_hook::consts::SIGTERM).expect("raise SIGTERM");
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !cancel.load(Ordering::SeqCst) && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            assert!(cancel.load(Ordering::SeqCst), "SIGTERM sets the cancel flag");
+        }
+        assert!(signals.idle.load(Ordering::SeqCst));
+        let (_live, cancel) = signals.begin_mount();
+        assert!(
+            !cancel.load(Ordering::SeqCst),
+            "a new mount starts with the cancel flag cleared"
+        );
     }
 }
