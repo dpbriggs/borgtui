@@ -189,15 +189,15 @@ impl LorentzProvider {
 
         match report {
             Ok(report) => {
+                // The library's presenter, not a string synthesised here:
+                // it already names every category of problem the report can
+                // carry (including the ones this counted by hand and the
+                // ones it silently dropped, such as divergent snapshot
+                // copies) and it is the same text `lorentz check` prints.
                 let error = if report.is_ok() {
                     None
                 } else {
-                    Some(format!(
-                        "{} missing chunk(s), {} corrupt chunk(s), {} bad snapshot(s)",
-                        report.missing_referenced.len(),
-                        report.corrupt.len(),
-                        report.bad_snapshots.len()
-                    ))
+                    Some(lorentz::report::summary_lines(&report).join("; "))
                 };
                 let is_ok = error.is_none();
                 send_check_complete!(progress_channel, repo_loc, error);
@@ -235,10 +235,17 @@ impl BackupProvider for LorentzProvider {
 
         let progress = progress_forwarder(progress_channel.clone(), repo_loc.clone());
         let repo_loc_clone = repo_loc.clone();
-        let handle = tokio::task::spawn_blocking(move || -> BorgResult<()> {
+        // `backup_with_report`, not `backup`: lorentz runs its automatic
+        // maintenance pass after the snapshot is durable, and `backup`
+        // discards what it did. The report is rendered below through
+        // `lorentz::report::summary_lines` — the library's one human
+        // presenter per report type (lorentz DESIGN.md §12) — so borgtui and
+        // the lorentz CLI describe the same outcome in the same words
+        // instead of each synthesising its own.
+        let handle = tokio::task::spawn_blocking(move || -> BorgResult<Vec<String>> {
             let lorentz_repo = open_repo(&repo_loc_clone, passphrase)?;
-            let snapshot = lorentz_repo
-                .backup(
+            let (snapshot, maintenance) = lorentz_repo
+                .backup_with_report(
                     lorentz::BackupOptions {
                         name: Some(archive_name),
                         paths,
@@ -252,12 +259,20 @@ impl BackupProvider for LorentzProvider {
                 .map_err(anyhow::Error::new)
                 .with_context(|| format!("Lorentz backup of {repo_loc_clone} failed"))?;
             tracing::info!("Snapshot taken! {}", snapshot.id.to_hex());
-            Ok(())
+            // Empty when the pass did nothing worth reporting, which is the
+            // common case — a quiet maintenance run stays quiet.
+            Ok(maintenance
+                .as_ref()
+                .map(lorentz::report::summary_lines)
+                .unwrap_or_default())
         });
 
         tokio::spawn(async move {
             match handle.await {
-                Ok(Ok(())) => {
+                Ok(Ok(maintenance_lines)) => {
+                    for line in maintenance_lines {
+                        send_info!(progress_channel, format!("[{repo_loc}] {line}"));
+                    }
                     if let Err(e) = progress_channel
                         .send(CommandResponse::CreateProgress(BackupCreateProgress {
                             repository: repo_loc,
