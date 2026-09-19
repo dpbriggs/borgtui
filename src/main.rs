@@ -923,6 +923,13 @@ async fn handle_action(
 }
 
 fn main() -> BorgResult<()> {
+    // lorentz' report lines (maintenance and check summaries) render times
+    // on the clock this tells them; without it they are UTC. chrono, not
+    // `time::UtcOffset::current_local_offset`, so it works however many
+    // threads exist by then.
+    lorentz::report::set_local_offset(time::UtcOffset::from_whole_seconds(
+        chrono::Local::now().offset().local_minus_utc(),
+    )?);
     let args = cli::get_args();
     let is_noninteractive = args.action.is_some();
     let file_appender = tracing_appender::rolling::hourly("/tmp", "borgtui.log");

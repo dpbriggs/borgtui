@@ -29,9 +29,13 @@ use crate::{
 use super::backup_provider::BackupProvider;
 
 const LOGGING_THROTTLE_TIME: Duration = Duration::from_millis(40);
-/// How long to wait for the mount thread to report a failure before assuming
-/// the mount came up successfully (lorentz' `mount` blocks until unmounted).
-const MOUNT_READINESS_WAIT: Duration = Duration::from_millis(500);
+/// How long `mount` waits for the mountpoint to become a mounted filesystem
+/// before giving up on saying so. Opening the repository comes first and
+/// includes the passphrase KDF, which is deliberately slow, so this is
+/// generous; a failure is reported the moment the mount thread returns.
+const MOUNT_READINESS_TIMEOUT: Duration = Duration::from_secs(60);
+/// How often `mount` looks for the mountpoint to have come up.
+const MOUNT_READINESS_POLL: Duration = Duration::from_millis(50);
 
 const LORENTZ_PASSPHRASE_REQUIRED: &str = "Lorentz repositories require a password! Please check your configuration using `borgtui config-path`";
 
@@ -314,6 +318,18 @@ fn retention_config(prune_options: &PruneOptions) -> lorentz::store::RetentionCo
         keep_yearly: policy.yearly,
         ..Default::default()
     }
+}
+
+/// Whether `path` is the root of a mounted filesystem: its device differs
+/// from its parent's. `Ok(false)` while nothing is mounted there yet; the
+/// error is a `stat` failure on either path.
+fn is_mountpoint(path: &Path) -> std::io::Result<bool> {
+    use std::os::unix::fs::MetadataExt;
+    let Some(parent) = path.parent() else {
+        // The filesystem root is always a mountpoint.
+        return Ok(true);
+    };
+    Ok(std::fs::metadata(path)?.dev() != std::fs::metadata(parent)?.dev())
 }
 
 /// Convert a snapshot's nanosecond timestamp into a `NaiveDateTime` in
@@ -601,10 +617,12 @@ impl BackupProvider for LorentzProvider {
             .map(|snapshot| snapshot.to_string());
 
         let repo_loc_clone = repo_loc.clone();
+        let mountpoint_clone = mountpoint.clone();
         let signals = MountSignals::get()?;
         // `lorentz::mount::mount` blocks until the filesystem is unmounted, so
         // this handle is deliberately never awaited to completion.
         let handle = tokio::task::spawn_blocking(move || -> BorgResult<()> {
+            let mountpoint = mountpoint_clone;
             // From here until the mount returns, Ctrl-C/SIGTERM unmount
             // instead of killing the process (see `MountSignals`).
             let (_live, cancel) = signals.begin_mount();
@@ -624,12 +642,9 @@ impl BackupProvider for LorentzProvider {
             };
             let lorentz_repo = Arc::new(open_repo(&repo_loc_clone, passphrase, &log_progress)?);
             tracing::info!(
-                "Mounting lorentz repo: {} at {}",
+                "About to mount lorentz repo {} at {}",
                 repo_loc_clone,
                 mountpoint.to_string_lossy()
-            );
-            tracing::info!(
-                "BorgTUI will block until the filesystem is unmounted (Ctrl-C unmounts it)."
             );
             let mounted = lorentz::mount::mount(
                 Arc::clone(&lorentz_repo),
@@ -644,20 +659,60 @@ impl BackupProvider for LorentzProvider {
             .map_err(anyhow::Error::new)
             .with_context(|| format!("Failed to mount lorentz repository {repo_loc_clone}"));
             forward_degraded(&lorentz_repo, &log_progress);
+            // Once the caller has returned, nobody joins this thread, so its
+            // outcome is reported here or not at all.
+            match &mounted {
+                Ok(()) => tracing::info!(
+                    "Unmounted lorentz repo {} from {}",
+                    repo_loc_clone,
+                    mountpoint.to_string_lossy()
+                ),
+                Err(e) => tracing::error!("Lorentz mount of {repo_loc_clone} ended with: {e:#}"),
+            }
             mounted
         });
 
-        // Give the mount a moment to fail loudly (bad passphrase, missing
-        // repository, ...) before reporting success.
-        tokio::select! {
-            joined = handle => match joined {
-                Ok(Ok(())) => tracing::info!("Lorentz mount for {repo_loc} exited immediately"),
-                Ok(Err(e)) => return Err(e),
-                Err(e) => return Err(anyhow!("Failed to spawn lorentz mount thread: {e}")),
-            },
-            _ = tokio::time::sleep(MOUNT_READINESS_WAIT) => {}
+        // Report success only once the filesystem is actually there, and a
+        // failure (bad passphrase, missing repository, FUSE refusing) as
+        // soon as the mount thread returns with it. Opening the repository
+        // — the slow passphrase KDF included — happens on that thread
+        // before the mount, so this can legitimately take a few seconds.
+        let deadline = Instant::now() + MOUNT_READINESS_TIMEOUT;
+        let mut last_stat_error = None;
+        while !handle.is_finished() {
+            match is_mountpoint(&mountpoint) {
+                Ok(true) => {
+                    tracing::info!(
+                        "Mounted lorentz repo {} at {}; it is served until unmounted \
+                         (Ctrl-C, or `fusermount3 -u`)",
+                        repo_loc,
+                        mountpoint.to_string_lossy()
+                    );
+                    return Ok(());
+                }
+                Ok(false) => {}
+                // A stale endpoint from an earlier crash stats as an error
+                // until the new mount replaces it; remembered, not fatal.
+                Err(e) => last_stat_error = Some(e),
+            }
+            if Instant::now() >= deadline {
+                let stat = match last_stat_error {
+                    Some(e) => format!("; the last stat of the mountpoint failed with: {e}"),
+                    None => String::new(),
+                };
+                return Err(anyhow!(
+                    "Lorentz mount of {repo_loc} at {} is still not serving after {:?}{stat}",
+                    mountpoint.to_string_lossy(),
+                    MOUNT_READINESS_TIMEOUT
+                ));
+            }
+            tokio::time::sleep(MOUNT_READINESS_POLL).await;
         }
-        Ok(())
+        match handle.await {
+            Ok(Ok(())) => Err(anyhow!("Lorentz mount of {repo_loc} exited before serving")),
+            Ok(Err(e)) => Err(e),
+            Err(e) => Err(anyhow!("Failed to spawn lorentz mount thread: {e}")),
+        }
     }
 
     async fn unmount(&self, mountpoint: PathBuf) -> BorgResult<()> {
@@ -778,8 +833,6 @@ impl BackupProvider for LorentzProvider {
 
 #[cfg(test)]
 mod tests {
-    use std::os::unix::fs::MetadataExt;
-
     use super::*;
     use crate::profiles::Encryption;
 
@@ -838,14 +891,8 @@ mod tests {
             .expect("backup")
     }
 
-    /// Whether `path` is the root of a mounted filesystem: its device
-    /// differs from its parent's.
-    fn is_mountpoint(path: &Path) -> bool {
-        let parent = path.parent().expect("mountpoint has a parent");
-        match (std::fs::metadata(path), std::fs::metadata(parent)) {
-            (Ok(here), Ok(above)) => here.dev() != above.dev(),
-            _ => false,
-        }
+    fn mounted(path: &Path) -> bool {
+        is_mountpoint(path).unwrap_or(false)
     }
 
     fn wait_until(deadline: Duration, mut condition: impl FnMut() -> bool) -> bool {
@@ -882,13 +929,13 @@ mod tests {
             .await
             .expect("mount");
         assert!(
-            wait_until(Duration::from_secs(10), || is_mountpoint(&mountpoint)),
+            wait_until(Duration::from_secs(10), || mounted(&mountpoint)),
             "the mount is serving"
         );
 
         signal_hook::low_level::raise(signal_hook::consts::SIGINT).expect("raise SIGINT");
         assert!(
-            wait_until(Duration::from_secs(10), || !is_mountpoint(&mountpoint)),
+            wait_until(Duration::from_secs(10), || !mounted(&mountpoint)),
             "SIGINT unmounts the filesystem"
         );
         let signals = MountSignals::get().unwrap();
@@ -898,6 +945,30 @@ mod tests {
         );
         // The mountpoint is an ordinary, readable directory again.
         std::fs::read_dir(&mountpoint).expect("mountpoint readable after unmount");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A mount that cannot start (wrong passphrase) is an error from
+    /// `mount`, not a success followed by a dead mountpoint.
+    #[tokio::test]
+    async fn mount_reports_a_failure_to_open() {
+        let dir = test_dir("mount-bad-passphrase");
+        let (repo_dir, _) = init_repo(&dir);
+        let repo = Repository::new(
+            repo_dir.to_string_lossy().to_string(),
+            Encryption::Raw("wrong".into()),
+            RepositoryOptions::Lorentz(Default::default()),
+        );
+        let mountpoint = dir.join("mnt");
+        let err = LorentzProvider
+            .mount(&repo, repo.path(), mountpoint.clone())
+            .await
+            .expect_err("a wrong passphrase fails the mount");
+        assert!(
+            format!("{err:#}").contains("Failed to open lorentz repository"),
+            "{err:#}"
+        );
+        assert!(!mounted(&mountpoint));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -920,11 +991,11 @@ mod tests {
             .await
             .expect("mount");
         assert!(
-            wait_until(Duration::from_secs(10), || is_mountpoint(&mountpoint)),
+            wait_until(Duration::from_secs(10), || mounted(&mountpoint)),
             "the mount is serving"
         );
         LorentzProvider.unmount(mountpoint.clone()).await.expect("unmount");
-        assert!(!is_mountpoint(&mountpoint), "unmounted");
+        assert!(!mounted(&mountpoint), "unmounted");
         let signals = MountSignals::get().unwrap();
         assert!(
             wait_until(Duration::from_secs(10), || signals.idle.load(Ordering::SeqCst)),

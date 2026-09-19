@@ -33,6 +33,7 @@ rustic_core = { version = "0.7.3", optional = true }
 serde = { version = "1.0.159", features = ["derive"] }
 serde_json = "1.0.95"
 signal-hook = "0.3"
+time = "0.3"
 tokio = { version = "1.27.0", features = ["full"] }
 tracing = "0.1.37"
 tracing-appender = "0.2.2"
