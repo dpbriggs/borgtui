@@ -7,7 +7,6 @@ edition = "2021"
 
 [dependencies]
 anyhow = "1.0.70"
-async-recursion = "1.0.4"
 async-trait = "0.1.81"
 #borgbackup = { path = "../borgbackup-fork", features = ["tokio"] }
 #borgbackup = { version = "0.10.0", features = ["tokio"] }
@@ -18,11 +17,11 @@ clap_complete = "4.3.0"
 clap_mangen = "0.2.11"
 crossterm = "0.26.1"
 dirs = "5.0.0"
-fuse_mt = "0.6.1"
+fuse_mt = { version = "0.6.1", optional = true }
 glob = "0.3.1"
-itertools = "0.14.0"
+itertools = { version = "0.14.0", optional = true }
 keyring = "2.0.1"
-libc = "0.2.169"
+libc = { version = "0.2.169", optional = true }
 lorentz = { path = "lorentz-stub", default-features = false, features = ["mount"], optional = true }
 notify = { version = "5.1.0", default-features = false, features = ["macos_kqueue"] }
 notify-rust = "4.8.0"
@@ -41,7 +40,7 @@ tracing-subscriber = "0.3.16"
 walkdir = "2.3.3"
 
 [features]
-rustic = ["dep:rustic_backend", "dep:rustic_core"]
+rustic = ["dep:rustic_backend", "dep:rustic_core", "dep:fuse_mt", "dep:itertools", "dep:libc"]
 # lorentz is not published: the dependency above is a stub (see
 # lorentz-stub/Cargo.toml), so the default build leaves the backend out.
 lorentz = ["dep:lorentz", "dep:signal-hook", "dep:time"]

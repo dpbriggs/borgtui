@@ -1,9 +1,7 @@
 use std::path::{Path, PathBuf};
 
-use async_recursion::async_recursion;
 use clap::{CommandFactory, Parser, Subcommand};
 use clap_complete::{generate, shells};
-use tokio::io::AsyncWriteExt;
 
 use crate::{
     profiles::{Passphrase, RepositoryKind},
@@ -249,27 +247,25 @@ pub(crate) enum Action {
 
 pub(crate) async fn print_manpage(man_root: PathBuf) -> BorgResult<()> {
     // Adapted from https://github.com/clap-rs/clap/discussions/3603#discussioncomment-3641542
-    #[async_recursion]
-    async fn write_man_page(dir: &Path, app: &clap::Command) -> BorgResult<()> {
+    // A handful of small files: plain blocking writes, so the recursion
+    // needs no boxed futures.
+    fn write_man_page(dir: &Path, app: &clap::Command) -> BorgResult<()> {
         // `get_display_name()` is `Some` for all instances, except the root.
         let name = app.get_display_name().unwrap_or_else(|| app.get_name());
-        let mut out = tokio::fs::File::create(dir.join(format!("{name}.1"))).await?;
-
         let mut buf = Vec::new();
         clap_mangen::Man::new(app.clone())
             .title(name)
             .render(&mut buf)?;
-        out.write_all(buf.as_slice()).await?;
-        out.flush().await?;
+        std::fs::write(dir.join(format!("{name}.1")), buf)?;
 
         for sub in app.get_subcommands() {
-            write_man_page(dir, sub).await?;
+            write_man_page(dir, sub)?;
         }
         Ok(())
     }
     let mut command = Args::command();
     command.build();
-    write_man_page(man_root.as_path(), &command).await?;
+    write_man_page(man_root.as_path(), &command)?;
     Ok(())
 }
 
