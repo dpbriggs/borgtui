@@ -23,7 +23,7 @@ glob = "0.3.1"
 itertools = "0.14.0"
 keyring = "2.0.1"
 libc = "0.2.169"
-lorentz = { path = "../lorentz", default-features = false, features = ["mount"] }
+lorentz = { path = "lorentz-stub", default-features = false, features = ["mount"], optional = true }
 notify = { version = "5.1.0", default-features = false, features = ["macos_kqueue"] }
 notify-rust = "4.8.0"
 open = "5.0.0"
@@ -32,8 +32,8 @@ rustic_backend = { version = "0.5.2", optional = true }
 rustic_core = { version = "0.7.3", optional = true }
 serde = { version = "1.0.159", features = ["derive"] }
 serde_json = "1.0.95"
-signal-hook = "0.3"
-time = "0.3"
+signal-hook = { version = "0.3", optional = true }
+time = { version = "0.3", optional = true }
 tokio = { version = "1.27.0", features = ["full"] }
 tracing = "0.1.37"
 tracing-appender = "0.2.2"
@@ -42,3 +42,6 @@ walkdir = "2.3.3"
 
 [features]
 rustic = ["dep:rustic_backend", "dep:rustic_core"]
+# lorentz is not published: the dependency above is a stub (see
+# lorentz-stub/Cargo.toml), so the default build leaves the backend out.
+lorentz = ["dep:lorentz", "dep:signal-hook", "dep:time"]

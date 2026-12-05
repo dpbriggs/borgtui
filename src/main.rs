@@ -469,6 +469,7 @@ async fn handle_action(
                 #[cfg(feature = "rustic")]
                 RepositoryKind::Rustic => RepositoryOptions::Rustic(Default::default()),
                 RepositoryKind::Restic => RepositoryOptions::Restic(Default::default()),
+                #[cfg(feature = "lorentz")]
                 RepositoryKind::Lorentz => RepositoryOptions::Lorentz(Default::default()),
             };
 
@@ -480,8 +481,28 @@ async fn handle_action(
             info!("Initialized Repository '{}' in {}", location, profile);
             Ok(())
         }
-        Action::Create => {
-            let profile = Profile::open_or_create(&profile_name).await?;
+        Action::Create { only_these_repos } => {
+            let mut profile = Profile::open_or_create(&profile_name).await?;
+            if !only_these_repos.is_empty() {
+                // Narrow the in-memory profile only; it is never saved here.
+                let skipped: Vec<String> = profile
+                    .repositories()
+                    .iter()
+                    .map(|repo| repo.path())
+                    .filter(|path| !only_these_repos.iter().any(|f| path.contains(f.as_str())))
+                    .collect();
+                for path in &skipped {
+                    info!("Skipping backup to {}", path);
+                    profile.remove_repository(path);
+                }
+                if profile.num_active_repositories() == 0 {
+                    bail!(
+                        "No active repository in profile {} matches {:?}. Use `borgtui list-repos` to see them.",
+                        profile,
+                        only_these_repos
+                    );
+                }
+            }
             info!("Creating backup for profile {}", profile);
             let handle = profile
                 .create_backup_with_notification(command_response_send)
@@ -525,6 +546,7 @@ async fn handle_action(
                 #[cfg(feature = "rustic")]
                 RepositoryKind::Rustic => RepositoryOptions::Rustic(Default::default()),
                 RepositoryKind::Restic => RepositoryOptions::Restic(Default::default()),
+                #[cfg(feature = "lorentz")]
                 RepositoryKind::Lorentz => RepositoryOptions::Lorentz(Default::default()),
             };
             let repo = Repository::new(
@@ -927,6 +949,7 @@ fn main() -> BorgResult<()> {
     // on the clock this tells them; without it they are UTC. chrono, not
     // `time::UtcOffset::current_local_offset`, so it works however many
     // threads exist by then.
+    #[cfg(feature = "lorentz")]
     lorentz::report::set_local_offset(time::UtcOffset::from_whole_seconds(
         chrono::Local::now().offset().local_minus_utc(),
     )?);

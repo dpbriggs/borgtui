@@ -83,7 +83,8 @@ pub(crate) enum Action {
         /// - /hdd2/NewBackup
         location: String,
 
-        /// Repository kind ("borg", "restic", "rustic" or "lorentz").
+        /// Repository kind ("borg", "restic", "rustic" or "lorentz"; rustic and
+        /// lorentz need the matching cargo feature).
         #[arg(long, default_value = "borg")]
         kind: RepositoryKind,
 
@@ -91,7 +92,12 @@ pub(crate) enum Action {
         passphrase_loc: PassphraseSource,
     },
     /// Create a new backup
-    Create,
+    Create {
+        /// If specified, only back up to repositories whose path contains one of
+        /// these strings (e.g. `borgtui create borgbase`). Consider using
+        /// `list-repos` to get repo urls.
+        only_these_repos: Vec<String>,
+    },
     /// Add a directory to the profile to backup
     Add {
         /// The directory or file path to add to backup
@@ -113,7 +119,8 @@ pub(crate) enum Action {
         #[arg(short, long)]
         rsh: Option<String>,
 
-        /// Repository kind ("borg", "restic", "rustic" or "lorentz").
+        /// Repository kind ("borg", "restic", "rustic" or "lorentz"; rustic and
+        /// lorentz need the matching cargo feature).
         #[arg(long, default_value = "borg")]
         kind: RepositoryKind,
 

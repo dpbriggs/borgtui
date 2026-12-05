@@ -1,3 +1,5 @@
 /target
 # the folder where I git pulled the arch aur repo
 /archlinux
+# Local cargo config: points the lorentz stub at ../lorentz
+/.cargo/config.toml

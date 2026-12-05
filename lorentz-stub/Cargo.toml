@@ -1,0 +1,18 @@
+# A stand-in for lorentz, which is not published. It lets cargo resolve the
+# optional `lorentz` dependency on a clone without ../lorentz; the default
+# build never compiles it. To build with the lorentz backend, point cargo at
+# the real crate with an (untracked) .cargo/config.toml:
+#
+#     paths = ["../lorentz"]
+#
+# then `cargo build --features lorentz`.
+[package]
+name = "lorentz"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[features]
+default = ["cli", "mount"]
+mount = []
+cli = []

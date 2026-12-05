@@ -11,7 +11,7 @@ use std::{
 use crate::{
     backends::{
         backup_provider::BackupProvider, borg_provider::BorgProvider,
-        lorentz_provider::LorentzProvider, restic_provider::ResticProvider,
+        restic_provider::ResticProvider,
     },
     cli::PassphraseSource,
     types::{
@@ -25,6 +25,8 @@ use keyring::Entry;
 use std::fs;
 use tracing::info;
 
+#[cfg(feature = "lorentz")]
+use crate::backends::lorentz_provider::LorentzProvider;
 #[cfg(feature = "rustic")]
 use crate::backends::rustic_provider::RusticProvider;
 
@@ -110,6 +112,7 @@ pub(crate) enum RepositoryKind {
     #[cfg(feature = "rustic")]
     Rustic,
     Restic,
+    #[cfg(feature = "lorentz")]
     Lorentz,
 }
 
@@ -120,6 +123,7 @@ impl std::fmt::Display for RepositoryKind {
             #[cfg(feature = "rustic")]
             RepositoryKind::Rustic => "rustic".to_string(),
             RepositoryKind::Restic => "restic".to_string(),
+            #[cfg(feature = "lorentz")]
             RepositoryKind::Lorentz => "lorentz".to_string(),
         };
         write!(f, "{sort}")
@@ -139,7 +143,9 @@ impl FromStr for RepositoryKind {
             "Rustic" => Ok(RepositoryKind::Rustic),
             "restic" => Ok(RepositoryKind::Restic),
             "Restic" => Ok(RepositoryKind::Restic),
+            #[cfg(feature = "lorentz")]
             "lorentz" => Ok(RepositoryKind::Lorentz),
+            #[cfg(feature = "lorentz")]
             "Lorentz" => Ok(RepositoryKind::Lorentz),
             otherwise => Err(anyhow::anyhow!("Unknown repository kind: {otherwise}")),
         }
@@ -176,6 +182,7 @@ impl ToLatestRepository for RepositoryV1 {
             #[cfg(feature = "rustic")]
             RepositoryKind::Rustic => RepositoryOptions::Rustic(Default::default()),
             RepositoryKind::Restic => RepositoryOptions::Restic(Default::default()),
+            #[cfg(feature = "lorentz")]
             RepositoryKind::Lorentz => RepositoryOptions::Lorentz(Default::default()),
         };
         Repository {
@@ -266,6 +273,7 @@ pub(crate) struct RusticOptions {}
 #[derive(Serialize, Deserialize, Debug, Clone, Default, PartialEq)]
 pub(crate) struct ResticOptions {}
 
+#[cfg(feature = "lorentz")]
 #[derive(Serialize, Deserialize, Debug, Clone, Default, PartialEq)]
 pub(crate) struct LorentzOptions {
     /// Target pack size in bytes. `None` uses the lorentz default.
@@ -279,6 +287,7 @@ pub(crate) enum RepositoryOptions {
     #[cfg(feature = "rustic")]
     Rustic(RusticOptions),
     Restic(ResticOptions),
+    #[cfg(feature = "lorentz")]
     Lorentz(LorentzOptions),
 }
 
@@ -312,6 +321,7 @@ impl RepositoryOptions {
         }
     }
 
+    #[cfg(feature = "lorentz")]
     pub(crate) fn lorentz_options(&self) -> BorgResult<LorentzOptions> {
         match self {
             RepositoryOptions::Lorentz(options) => Ok(options.clone()),
@@ -407,6 +417,7 @@ impl Repository {
         self.config.restic_options()
     }
 
+    #[cfg(feature = "lorentz")]
     #[allow(unused)]
     pub(crate) fn lorentz_options(&self) -> BorgResult<LorentzOptions> {
         self.config.lorentz_options()
@@ -468,6 +479,7 @@ impl Repository {
             #[cfg(feature = "rustic")]
             RepositoryOptions::Rustic(_) => Box::new(RusticProvider {}),
             RepositoryOptions::Restic(_) => Box::new(ResticProvider {}),
+            #[cfg(feature = "lorentz")]
             RepositoryOptions::Lorentz(_) => Box::new(LorentzProvider {}),
         }
     }
@@ -478,6 +490,7 @@ impl Repository {
             #[cfg(feature = "rustic")]
             RepositoryOptions::Rustic(_) => "Rustic",
             RepositoryOptions::Restic(_) => "Restic",
+            #[cfg(feature = "lorentz")]
             RepositoryOptions::Lorentz(_) => "Lorentz",
         }
     }
@@ -1117,6 +1130,7 @@ mod tests {
 }
 "#;
 
+    #[cfg(feature = "lorentz")]
     const GOLDEN_V2_CONFIG_WITH_LORENTZ: &str = r#"
 {
   "name": "dev",
@@ -1159,6 +1173,7 @@ mod tests {
 }
 "#;
 
+    #[cfg(feature = "lorentz")]
     #[test]
     fn can_load_new_config_with_lorentz() {
         let profile: Profile = serde_json::from_str(GOLDEN_V2_CONFIG_WITH_LORENTZ).unwrap();
@@ -1170,6 +1185,7 @@ mod tests {
         assert_eq!(profile.repositories()[1].repo_kind_name(), "Lorentz");
     }
 
+    #[cfg(feature = "lorentz")]
     #[test]
     fn lorentz_repository_kind_round_trips() {
         let kind = RepositoryKind::from_str("lorentz").expect("lorentz is a known kind");
