@@ -4,8 +4,8 @@ use crate::types::{
     BackupCreateProgress, BackupCreationProgress, BorgResult, CheckComplete, CheckProgress,
     PrettyBytes, RepositoryArchives, RingBuffer,
 };
-use crossterm::event::{KeyEvent, KeyModifiers};
-use crossterm::{
+use ratatui::crossterm::event::{KeyEvent, KeyModifiers};
+use ratatui::crossterm::{
     event::{self, DisableMouseCapture, EnableMouseCapture, Event, KeyCode},
     execute,
     terminal::{disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen},
@@ -1050,7 +1050,7 @@ impl BorgTui {
             // Remove finished popups
             self.popup_stack.retain(|popup| !popup.is_done());
             // Handle keyboard input
-            if crossterm::event::poll(timeout)? {
+            if ratatui::crossterm::event::poll(timeout)? {
                 if let Event::Key(key) = event::read()? {
                     match self.popup_stack.pop() {
                         Some(mut popup) => {
@@ -1428,7 +1428,7 @@ impl BorgTui {
             .collect();
         datasets.extend(original_size_metrics.iter().map(|(repo_name, points)| {
             Dataset::default()
-                .name(repo_name)
+                .name(repo_name.clone())
                 .marker(symbols::Marker::Braille)
                 .style(Style::default().fg(Color::Red))
                 .graph_type(GraphType::Line)
@@ -1813,7 +1813,7 @@ impl BorgTui {
         let chunks = Layout::default()
             .direction(Direction::Horizontal)
             .constraints([Constraint::Percentage(20), Constraint::Percentage(80)])
-            .split(frame.size());
+            .split(frame.area());
         (chunks[0], chunks[1])
     }
 
@@ -1982,7 +1982,7 @@ impl BorgTui {
                     Constraint::Percentage(80),
                     Constraint::Percentage(10),
                 ])
-                .split(frame.size())[1];
+                .split(frame.area())[1];
             let corner = Layout::default()
                 .direction(Direction::Horizontal)
                 .constraints([

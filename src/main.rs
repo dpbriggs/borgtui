@@ -277,12 +277,27 @@ fn watch_profile_for_changes(
     profile_path: PathBuf,
     response_send: CommandResponseSender,
 ) -> BorgResult<()> {
+    // Editors save either in place or by writing a temporary file and
+    // renaming it over the profile. A watch on the profile path (which
+    // follows a symlinked profile to its target) sees the first; the second
+    // replaces the inode, so also watch the directory holding the real file
+    // and keep only the events that name it.
+    let real_path = std::fs::canonicalize(&profile_path).unwrap_or_else(|_| profile_path.clone());
+    let watched_dir = real_path.parent().map(Path::to_path_buf);
+    let profile_names: Vec<std::ffi::OsString> = [&profile_path, &real_path]
+        .iter()
+        .filter_map(|p| p.file_name().map(|n| n.to_os_string()))
+        .collect();
     let profile_path_clone = profile_path.clone();
     let mut watcher =
         notify::recommended_watcher(move |res: Result<notify::Event, _>| match res {
             Ok(event) => {
-                let is_modify = event.kind.is_modify();
-                tracing::debug!("is_modify: {}", is_modify);
+                let names_profile = event.paths.iter().any(|path| {
+                    path.file_name()
+                        .is_some_and(|name| profile_names.iter().any(|n| n == name))
+                });
+                let is_modify = names_profile && (event.kind.is_modify() || event.kind.is_create());
+                tracing::debug!("is_modify: {} ({:?})", is_modify, event.kind);
                 if is_modify {
                     match Profile::blocking_open_path(profile_path_clone.clone()) {
                         Ok(profile) => {
@@ -303,9 +318,19 @@ fn watch_profile_for_changes(
             ),
         })?;
 
-    std::thread::spawn(move || loop {
-        if let Err(e) = watcher.watch(&profile_path, notify::RecursiveMode::NonRecursive) {
-            error!("Failed to watcher.watch: {}", e)
+    if let Err(e) = watcher.watch(&profile_path, notify::RecursiveMode::NonRecursive) {
+        error!("Failed to watch {}: {}", profile_path.display(), e)
+    }
+    if let Some(dir) = watched_dir {
+        if let Err(e) = watcher.watch(&dir, notify::RecursiveMode::NonRecursive) {
+            error!("Failed to watch {}: {}", dir.display(), e)
+        }
+    }
+    // The watcher stops when dropped; keep it for the life of the process.
+    std::thread::spawn(move || {
+        let _watcher = watcher;
+        loop {
+            std::thread::park();
         }
     });
 
