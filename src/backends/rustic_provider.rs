@@ -180,7 +180,7 @@ const SUBSTANTIAL_CHANGE_THRESHOLD: f64 = 0.10;
 const SUBSTANTIAL_CHANGE_THRESHOLD_TIME: std::time::Duration =
     std::time::Duration::from_millis(200);
 
-impl rustic_core::Progress for ProgressEmitter {
+impl rustic_core::RusticProgress for ProgressEmitter {
     fn is_hidden(&self) -> bool {
         self.hidden
     }
@@ -189,7 +189,7 @@ impl rustic_core::Progress for ProgressEmitter {
         self.length.store(len, std::sync::atomic::Ordering::SeqCst);
     }
 
-    fn set_title(&self, title: &'static str) {
+    fn set_title(&self, title: &str) {
         let mut guard = self.title.write().unwrap();
         *guard = title.to_string();
         self.force_emit_now
@@ -227,23 +227,24 @@ impl rustic_core::Progress for ProgressEmitter {
 }
 
 impl rustic_core::ProgressBars for ProgressEmitter {
-    type P = ProgressEmitter;
-
-    fn progress_hidden(&self) -> Self::P {
-        self.clone()
+    // Spinners, counters and byte counts all report through the same
+    // emitter; rustic asks for hidden progress with `Progress::hidden()`.
+    fn progress(
+        &self,
+        _progress_type: rustic_core::ProgressType,
+        prefix: &str,
+    ) -> rustic_core::Progress {
+        rustic_core::Progress::new(self.with_prefix(prefix.to_string()))
     }
+}
 
-    fn progress_spinner(&self, prefix: impl Into<std::borrow::Cow<'static, str>>) -> Self::P {
-        self.with_prefix(prefix.into().to_string())
-    }
-
-    fn progress_counter(&self, prefix: impl Into<std::borrow::Cow<'static, str>>) -> Self::P {
-        self.with_prefix(prefix.into().to_string())
-    }
-
-    fn progress_bytes(&self, prefix: impl Into<std::borrow::Cow<'static, str>>) -> Self::P {
-        self.with_prefix(prefix.into().to_string())
-    }
+/// A snapshot's time on the local clock, the way borg archive times read.
+fn creation_date(time: &rustic_core::jiff::Zoned) -> chrono::NaiveDateTime {
+    let ts = time.timestamp();
+    chrono::DateTime::from_timestamp(ts.as_second(), ts.subsec_nanosecond() as u32)
+        .unwrap_or_default()
+        .with_timezone(&chrono::Local)
+        .naive_local()
 }
 
 fn rustic_cache_dir() -> Option<PathBuf> {
@@ -279,7 +280,7 @@ impl BackupProvider for RusticProvider {
         if exclude_caches {
             filter_opts = filter_opts.exclude_if_present(["CACHEDIR.TAG".to_string()]);
         }
-        filter_opts = filter_opts.globs(
+        let excludes = rustic_core::Excludes::default().globs(
             exclude_patterns
                 .iter()
                 .map(|exclude_pattern| format!("!{exclude_pattern}"))
@@ -302,17 +303,19 @@ impl BackupProvider for RusticProvider {
             // Passphrase
             let passphrase = passphrase_from_repo(&repo)?;
             // Actually open the connection
-            let mut repo_opts =
-                rustic_core::RepositoryOptions::default().password(passphrase.inner());
+            let credentials = rustic_core::Credentials::password(passphrase.inner());
+            let mut repo_opts = rustic_core::RepositoryOptions::default();
             if let Some(cache_dir) = rustic_cache_dir() {
                 repo_opts = repo_opts.cache_dir(cache_dir);
                 repo_opts.no_cache = false;
             }
             let rustic_repo =
                 rustic_core::Repository::new_with_progress(&repo_opts, &backends, pb.clone())?
-                    .open()?
+                    .open(&credentials)?
                     .to_indexed_ids()?;
-            let backup_opts = rustic_core::BackupOptions::default().ignore_filter_opts(filter_opts);
+            let backup_opts = rustic_core::BackupOptions::default()
+                .ignore_filter_opts(filter_opts)
+                .excludes(excludes);
             let sources = rustic_core::PathList::from_iter(backup_paths);
             let mut snap = rustic_core::SnapshotOptions::default()
                 .add_tags("borgtui")?
@@ -349,19 +352,20 @@ impl BackupProvider for RusticProvider {
             .repository(&repo_loc)
             .to_backends()?;
 
-        let mut repo_opts = rustic_core::RepositoryOptions::default();
-        if let Some(passphrase) = passphrase {
-            repo_opts = repo_opts.password(passphrase.inner())
-        }
+        let Some(passphrase) = passphrase else {
+            anyhow::bail!("Restic repository {repo_loc} has no password set; rustic needs one.");
+        };
+        let credentials = rustic_core::Credentials::password(passphrase.inner());
+        let repo_opts = rustic_core::RepositoryOptions::default();
         let res = tokio::task::spawn_blocking(move || -> BorgResult<RepositoryArchives> {
             let snapshots = rustic_core::Repository::new(&repo_opts, &backends)?
-                .open()?
+                .open(&credentials)?
                 .get_all_snapshots()?;
             let mut archives: Vec<Archive> = snapshots
                 .iter()
                 .map(|snapshot| Archive {
                     name: snapshot.label.clone(),
-                    creation_date: snapshot.time.date_naive().into(),
+                    creation_date: creation_date(&snapshot.time),
                 })
                 .collect();
             // Sort so the most recent archive is the last (borg behaviour)
@@ -394,11 +398,16 @@ impl BackupProvider for RusticProvider {
             .repository(&repo_loc)
             .to_backends()?;
 
-        let repo_opts = rustic_core::RepositoryOptions::default().password(passphrase.inner());
+        let credentials = rustic_core::Credentials::password(passphrase.inner());
+        let repo_opts = rustic_core::RepositoryOptions::default();
         let key_opts = rustic_core::KeyOptions::default();
         let config_opts = rustic_core::ConfigOptions::default();
         tracing::info!("Initializing rustic repo: {repo_loc}");
-        rustic_core::Repository::new(&repo_opts, &backends)?.init(&key_opts, &config_opts)?;
+        rustic_core::Repository::new(&repo_opts, &backends)?.init(
+            &credentials,
+            &key_opts,
+            &config_opts,
+        )?;
         tracing::info!("Successfully initialized rustic repo: {repo_loc}");
         Ok(())
     }
@@ -428,11 +437,13 @@ impl BackupProvider for RusticProvider {
             .repository(&repo_loc)
             .to_backends()?;
 
-        let repo_opts = rustic_core::RepositoryOptions::default().password(passphrase.inner());
+        let credentials = rustic_core::Credentials::password(passphrase.inner());
+        let repo_opts = rustic_core::RepositoryOptions::default();
 
         // TODO: do something with this join handle
         let _join_handle = tokio::task::spawn_blocking(move || -> BorgResult<()> {
-            let rustic_repo = rustic_core::Repository::new(&repo_opts, &backends)?.open()?;
+            let rustic_repo =
+                rustic_core::Repository::new(&repo_opts, &backends)?.open(&credentials)?;
 
             let (_repo_path, snapshot_label) =
                 given_repository_path.split_once("::").unwrap_or_default();
@@ -497,25 +508,32 @@ impl BackupProvider for RusticProvider {
         let pb = ProgressEmitter::info(progress_channel.clone(), repo_loc.clone());
         let handle = tokio::task::spawn_blocking(move || {
             // Actually open the connection
-            let repo_opts = rustic_core::RepositoryOptions::default().password(passphrase.inner());
+            let credentials = rustic_core::Credentials::password(passphrase.inner());
+            let repo_opts = rustic_core::RepositoryOptions::default();
             let rustic_repo =
-                rustic_core::Repository::new_with_progress(&repo_opts, &backends, pb)?.open()?;
+                rustic_core::Repository::new_with_progress(&repo_opts, &backends, pb)?
+                    .open(&credentials)?;
             let keep_options = rustic_core::KeepOptions::default()
                 .keep_daily(prune_options.keep_daily.get() as i32)
                 .keep_weekly(prune_options.keep_weekly.get() as i32)
                 .keep_monthly(prune_options.keep_monthly.get() as i32)
                 .keep_yearly(prune_options.keep_yearly.get() as i32);
-            let forget_ids = rustic_repo
-                .get_forget_snapshots(
-                    &keep_options,
-                    rustic_core::SnapshotGroupCriterion::default()
-                        .hostname(false)
-                        .label(false)
-                        .paths(false)
-                        .tags(false),
-                    |_| true,
-                )?
-                .into_forget_ids();
+            // All snapshots form one group: borgtui names them per profile,
+            // not per host, label, path set or tags.
+            let grouped = rustic_core::Grouped::from_items(
+                rustic_repo.get_all_snapshots()?,
+                rustic_core::SnapshotGroupCriterion::default()
+                    .hostname(false)
+                    .label(false)
+                    .paths(false)
+                    .tags(false),
+            );
+            let forget_ids = rustic_core::ForgetGroups::from_grouped_snapshots_with_retention(
+                grouped,
+                &keep_options,
+                &rustic_core::jiff::Zoned::now(),
+            )?
+            .into_forget_ids();
             // TODO: use send_info_blocking (and write that macro)
             tracing::info!(
                 "Removing {} rustic snapshots in {}.",
@@ -570,9 +588,11 @@ impl BackupProvider for RusticProvider {
         let progress_channel_clone = progress_channel.clone();
         let res = tokio::task::spawn_blocking(move || {
             let pb = ProgressEmitter::check(progress_channel_clone, repo_loc.clone());
-            let repo_opts = rustic_core::RepositoryOptions::default().password(passphrase.inner());
+            let credentials = rustic_core::Credentials::password(passphrase.inner());
+            let repo_opts = rustic_core::RepositoryOptions::default();
             let rustic_repo =
-                rustic_core::Repository::new_with_progress(&repo_opts, &backends, pb)?.open()?;
+                rustic_core::Repository::new_with_progress(&repo_opts, &backends, pb)?
+                    .open(&credentials)?;
             let check_options = rustic_core::CheckOptions::default();
             rustic_repo.check(check_options)
         })
